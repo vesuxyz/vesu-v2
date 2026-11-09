@@ -990,9 +990,7 @@ mod Pool {
 
             // an invalid price blocks liquidation explicitly, before `compute_liquidation_amounts` divides
             // by it; `update_position` would reject it too, but only after that arithmetic has run
-            assert!(
-                context.collateral_asset_price.is_valid && context.debt_asset_price.is_valid, "invalid-oracle",
-            );
+            assert!(context.collateral_asset_price.is_valid && context.debt_asset_price.is_valid, "invalid-oracle");
             // and with the price guard enabled, a valid price must also be one the oracle confirms
             // (§6.7): no sudden unexplained move, no disagreement with the reference
             if self.price_guard.read() {

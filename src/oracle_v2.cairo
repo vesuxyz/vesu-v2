@@ -28,10 +28,10 @@ pub enum PriceRouteKind {
     Chainlink,
     /// base leg × on-chain ERC-4626 conversion rate
     Scaled,
-    /// legacy path, retained for assets without an acceptable route; spot only, no TWAP
+    /// legacy path, retained for assets without an acceptable route; spot only, no TWAP.
+    /// The Ekubo TWAP kind is deferred from v1 (Oracle_Redesign.md §5). If it returns it must be appended
+    /// after this variant: one inserted before it would change how every stored `Pragma` route decodes.
     Pragma,
-    // The Ekubo TWAP kind is deferred from v1 (Oracle_Redesign.md §5). If it returns, append it here:
-    // a variant inserted before `Pragma` would change how every stored `Pragma` route decodes.
 }
 
 #[derive(PartialEq, Copy, Drop, Serde, starknet::Store)]

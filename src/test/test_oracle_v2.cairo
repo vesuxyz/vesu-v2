@@ -27,8 +27,8 @@ mod TestOracleV2 {
     };
     use vesu::test::mock_oracle_v2::{
         IMockChainlinkFeedDispatcher, IMockChainlinkFeedDispatcherTrait, IMockERC4626Dispatcher,
-        IMockERC4626DispatcherTrait, IMockOracleV2UpgradeDispatcher, IMockOracleV2UpgradeDispatcherTrait, IMockWrapperTokenDispatcher,
-        IMockWrapperTokenDispatcherTrait,
+        IMockERC4626DispatcherTrait, IMockOracleV2UpgradeDispatcher, IMockOracleV2UpgradeDispatcherTrait,
+        IMockWrapperTokenDispatcher, IMockWrapperTokenDispatcherTrait,
     };
     use vesu::test::setup_v2::{deploy_asset_with_decimals, deploy_contract, deploy_with_args};
     use vesu::units::{PERCENT, SCALE};
@@ -1133,7 +1133,9 @@ mod TestOracleV2 {
     fn test_reference_config_rejects_a_twap() {
         let env = setup();
         let (asset, _) = setup_usd_asset(env, 18, 300_000_000_000);
-        set_reference(env, asset, OracleConfig { start_time_offset: 3600, time_window: 1800, ..reference_config(3600) });
+        set_reference(
+            env, asset, OracleConfig { start_time_offset: 3600, time_window: 1800, ..reference_config(3600) },
+        );
     }
 
     // ------------------------------------------------------------------------------------------
