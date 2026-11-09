@@ -14,7 +14,6 @@ pub mod v_token;
 
 pub mod vendor {
     pub mod chainlink;
-    pub mod ekubo;
     pub mod erc20;
     pub mod erc4626;
     pub mod pragma;

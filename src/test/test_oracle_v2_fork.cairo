@@ -23,15 +23,13 @@ mod TestOracleV2Fork {
         IOracleDispatcher, IOracleDispatcherTrait, IPragmaOracleDispatcher, IPragmaOracleDispatcherTrait,
     };
     use vesu::oracle_v2::{
-        ChainlinkConfig, EkuboConfig, IOracleV2Dispatcher, IOracleV2DispatcherTrait, MIN_TWAP_WINDOW, PriceRouteKind,
-        ScaledConfig,
+        ChainlinkConfig, IOracleV2Dispatcher, IOracleV2DispatcherTrait, PriceRouteKind, ScaledConfig,
     };
     use vesu::pool::{IPoolDispatcher, IPoolDispatcherTrait};
     use vesu::test::mock_oracle_v2::{IMockChainlinkFeedDispatcher, IMockChainlinkFeedDispatcherTrait};
     use vesu::test::setup_v2::deploy_with_args;
     use vesu::units::{PERCENT, SCALE};
     use vesu::vendor::chainlink::{IChainlinkAggregatorDispatcher, IChainlinkAggregatorDispatcherTrait};
-    use vesu::vendor::ekubo::{IEkuboOracleDispatcher, IEkuboOracleDispatcherTrait};
     use vesu::vendor::erc4626::{IERC4626Dispatcher, IERC4626DispatcherTrait};
 
     /// timestamp of the pinned block
@@ -158,11 +156,9 @@ mod TestOracleV2Fork {
     }
 
     // --- §5 / Appendix A --------------------------------------------------------------------------
+    /// EKUBO stays on the legacy Pragma kind in v1; the Ekubo TWAP route is deferred (§5)
     fn ekubo() -> ContractAddress {
         contract_address_const::<0x075afe6402ad5a5c20dd25e10ec3b3986acaa647b77e4ae24b0cbc9a54a27a87>()
-    }
-    fn ekubo_oracle_extension() -> ContractAddress {
-        contract_address_const::<0x005e470ff654d834983a46b8f29dfa99963d5044b993cb7b9c92243a69dab38f>()
     }
     fn pragma_oracle() -> ContractAddress {
         contract_address_const::<0x02a85bd616f912537c50a49a4076db02c00b29b2cdc8a197ce92ed1837fa875b>()
@@ -299,24 +295,8 @@ mod TestOracleV2Fork {
         env.oracle.add_scaled_asset(asset, scaled_config(base_asset, asset));
     }
 
-    fn ekubo_config(window: u64) -> EkuboConfig {
-        EkuboConfig {
-            oracle_extension: ekubo_oracle_extension(),
-            quote_asset: eth(),
-            base_decimals: 0,
-            quote_decimals: 0,
-            window,
-            max_spot_deviation: 10 * PERCENT.try_into().unwrap(),
-        }
-    }
-
-    fn add_ekubo(env: Env, window: u64) {
-        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
-        env.oracle.add_ekubo_asset(ekubo(), ekubo_config(window));
-    }
-
     /// configures every §4.2 route on one router: direct feeds, BTC parity, the six Endur wrappers,
-    /// EKUBO, and the §8 assets left on Pragma
+    /// and the §8 assets and EKUBO left on Pragma
     fn setup_all_routes(env: Env) {
         add_chainlink(env, eth(), eth_usd_feed(), VOLATILE_STALENESS);
         add_chainlink(env, strk(), strk_usd_feed(), VOLATILE_STALENESS);
@@ -332,7 +312,6 @@ mod TestOracleV2Fork {
         add_scaled(env, xsbtc(), solvbtc());
         add_scaled(env, xtbtc(), tbtc());
         add_scaled(env, xstrkbtc(), strkbtc());
-        add_ekubo(env, 3600);
         // sec 8's wstETH direction, now that the feed it was waiting on exists: an ETH-quoted
         // Chainlink feed composed over ETH/USD. The slow staleness bound is deliberate — see
         // `test_fork_wsteth_feed_needs_the_slow_staleness_bound`.
@@ -345,7 +324,7 @@ mod TestOracleV2Fork {
                     feed: wsteth_eth_feed(), feed_decimals: 0, max_staleness: STABLE_STALENESS, quote_asset: eth(),
                 },
             );
-        for asset in array![susn(), mre7btc(), mre7yield()] {
+        for asset in array![susn(), mre7btc(), mre7yield(), ekubo()] {
             cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
             env.oracle.add_pragma_asset(asset, live_oracle().oracle_config(asset));
         }
@@ -810,93 +789,12 @@ mod TestOracleV2Fork {
     }
 
     // ------------------------------------------------------------------------------------------
-    // §5 — the Ekubo leg
-    // ------------------------------------------------------------------------------------------
-
-    /// The regression test for the `Option<u64>` return of `get_earliest_observation_time`. Reading it
-    /// as a bare `u64` picks up the `Some` variant tag instead of the timestamp, which the
-    /// `earliest == 0` guard then turns into "no history" — making every EkuboTwap route invalid on
-    /// mainnet forever while every mock-based test still passed.
-    #[test]
-    #[fork("OracleMainnet")]
-    fn test_fork_ekubo_extension_reports_real_observation_history() {
-        let extension = IEkuboOracleDispatcher { contract_address: ekubo_oracle_extension() };
-        let earliest = extension.get_earliest_observation_time(ekubo(), eth()).expect('pair must be tracked');
-        assert!(earliest > 1_700_000_000, "earliest {} is a variant tag, not a timestamp", earliest);
-        assert!(earliest + MIN_TWAP_WINDOW < BLOCK_TIMESTAMP, "EKUBO/ETH must have more than one window of history");
-    }
-
-    #[test]
-    #[fork("OracleMainnet")]
-    fn test_fork_ekubo_twap_composes_with_the_live_eth_feed() {
-        let env = setup();
-        add_chainlink(env, eth(), eth_usd_feed(), VOLATILE_STALENESS);
-        add_ekubo(env, 3600);
-
-        let (ratio, ratio_is_valid) = env.oracle.twap(ekubo(), 3600);
-        assert!(ratio_is_valid, "the live EKUBO/ETH TWAP must resolve");
-        // EKUBO/ETH was 0.000201414064807535 at this block
-        assert_in_band(ratio, SCALE / 100_000, SCALE / 100, "EKUBO/ETH ratio");
-
-        let price = env.price_oracle.price(ekubo());
-        assert!(price.is_valid, "the composed EKUBO/USD price must be valid");
-        assert!(price.value == ratio * env.price_oracle.price(eth()).value / SCALE, "composition mismatch");
-        // implied EKUBO/USD was $0.5007
-        assert_in_band(price.value, SCALE / 100, 50 * SCALE, "EKUBO/USD");
-
-        // the minimum window resolves too, and the two windows agree closely on a real pool
-        let short = setup();
-        add_chainlink(short, eth(), eth_usd_feed(), VOLATILE_STALENESS);
-        add_ekubo(short, MIN_TWAP_WINDOW);
-        let (short_ratio, short_is_valid) = short.oracle.twap(ekubo(), MIN_TWAP_WINDOW);
-        assert!(short_is_valid, "the minimum window must resolve on a live pair");
-        assert_within_bps(short_ratio, ratio, 1000, "the 30m and 1h TWAPs disagree sharply");
-    }
-
-    /// §5: "MUST return `is_valid: false` if the extension has no observation older than the window
-    /// (insufficient history), rather than silently shortening the window" — against a live pair whose
-    /// history is real but finite.
-    #[test]
-    #[fork("OracleMainnet")]
-    fn test_fork_ekubo_window_longer_than_live_history_is_invalid() {
-        let env = setup();
-        add_chainlink(env, eth(), eth_usd_feed(), VOLATILE_STALENESS);
-        add_ekubo(env, 3600);
-
-        let earliest = IEkuboOracleDispatcher { contract_address: ekubo_oracle_extension() }
-            .get_earliest_observation_time(ekubo(), eth())
-            .expect('pair must be tracked');
-        let available = BLOCK_TIMESTAMP - earliest;
-
-        let (ratio, is_valid) = env.oracle.twap(ekubo(), available + 1);
-        assert!(!is_valid && ratio == 0, "a window one second longer than the history must be invalid");
-        // one second inside it still resolves, so the boundary is where it is claimed to be
-        let (_, is_valid) = env.oracle.twap(ekubo(), available);
-        assert!(is_valid, "a window exactly covering the available history must resolve");
-    }
-
-    /// §5's advisory deviation bound, evaluated against the real pool rather than a fixture.
-    #[test]
-    #[fork("OracleMainnet")]
-    fn test_fork_ekubo_spot_deviation_is_computable_and_advisory() {
-        let env = setup();
-        add_chainlink(env, eth(), eth_usd_feed(), VOLATILE_STALENESS);
-        add_ekubo(env, 3600);
-
-        let (deviation, is_valid) = env.oracle.spot_deviation(ekubo());
-        assert!(is_valid, "spot deviation must be computable on a live pair");
-        assert!(deviation < 50 * PERCENT, "a {} deviation on the live pool is implausible", deviation);
-        // whatever it reads, it never invalidates — §5, and §6.0's reason for it
-        assert!(env.price_oracle.price(ekubo()).is_valid, "spot deviation must stay advisory");
-    }
-
-    // ------------------------------------------------------------------------------------------
     // §3.3 / §3.4 — composition and failure isolation against live contracts
     // ------------------------------------------------------------------------------------------
 
     /// §3.3: the quote leg must resolve terminally. On live routes that means neither a Scaled asset
-    /// nor an EkuboTwap asset can serve as one, which is checked at configuration time and — more
-    /// importantly — is structural at read time.
+    /// nor a composed Chainlink asset (wstETH) can serve as one, which is checked at configuration time
+    /// and — more importantly — is structural at read time.
     #[test]
     #[fork("OracleMainnet")]
     fn test_fork_live_composite_routes_are_not_usable_as_quote_legs() {
@@ -904,7 +802,7 @@ mod TestOracleV2Fork {
         setup_all_routes(env);
 
         // each composite route resolves, but not terminally
-        for asset in array![xstrk(), xwbtc(), ekubo()] {
+        for asset in array![xstrk(), xwbtc(), wsteth()] {
             assert!(env.price_oracle.price(asset).is_valid, "the composite route itself must price");
             assert!(!env.oracle.price_terminal(asset).is_valid, "a composite route must not resolve terminally");
         }
@@ -1024,7 +922,7 @@ mod TestOracleV2Fork {
         let env = setup();
         setup_all_routes(env);
 
-        for asset in array![susn(), mre7btc(), mre7yield()] {
+        for asset in array![susn(), mre7btc(), mre7yield(), ekubo()] {
             assert!(env.oracle.route_kind(asset) == PriceRouteKind::Pragma, "a sec 8 asset must stay on Pragma");
             assert!(env.price_oracle.price(asset).is_valid, "a sec 8 asset must still price through Pragma");
             // and as a Pragma route it is terminal, so it may legitimately quote other assets
@@ -1578,7 +1476,7 @@ mod TestOracleV2Fork {
     ///
     /// Observed divergence at this block: ETH 16 bps, USDC 1 bps, USDT 17 bps, STRK 3 bps,
     /// BTC-parity wrappers 36 bps (Chainlink BTC/USD vs Pragma BTC/USD), WBTC 10 bps,
-    /// Endur wrappers single-digit to tens of bps, EKUBO 47 bps.
+    /// Endur wrappers single-digit to tens of bps. EKUBO, on the legacy Pragma kind, matches exactly.
     #[test]
     #[fork("OracleMainnet")]
     fn test_fork_shadow_parity_across_every_planned_route() {
@@ -1618,10 +1516,10 @@ mod TestOracleV2Fork {
             );
         }
 
-        // EKUBO is the widest leg: a thin pool's geomean TWAP times ETH/USD, against Pragma's own
-        // EKUBO/USD key. §5 predicts exactly this ordering.
-        let ekubo_bps = divergence_bps(env.price_oracle.price(ekubo()).value, live.price(ekubo()).value);
-        assert!(ekubo_bps < 300, "EKUBO diverges from Pragma by {} bps", ekubo_bps);
+        // EKUBO stays on the live oracle's own Pragma config (§5), so it must not move at all
+        assert!(
+            env.price_oracle.price(ekubo()).value == live.price(ekubo()).value, "EKUBO must price exactly as today",
+        );
     }
 
     /// Every planned route resolving on one router at one block — the closest thing to a dress
@@ -1650,6 +1548,6 @@ mod TestOracleV2Fork {
         for asset in array![xstrk(), xwbtc(), xlbtc(), xsbtc(), xtbtc(), xstrkbtc()] {
             assert!(env.oracle.route_kind(asset) == PriceRouteKind::Scaled, "expected a Scaled route");
         }
-        assert!(env.oracle.route_kind(ekubo()) == PriceRouteKind::EkuboTwap, "expected an EkuboTwap route");
+        assert!(env.oracle.route_kind(ekubo()) == PriceRouteKind::Pragma, "EKUBO must stay on Pragma in v1");
     }
 }

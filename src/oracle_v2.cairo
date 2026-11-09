@@ -2,16 +2,10 @@ use starknet::{ClassHash, ContractAddress};
 use vesu::data_model::AssetPrice;
 use vesu::oracle::OracleConfig;
 
-/// Hard floor for the Ekubo TWAP window. A shorter window is rejected at configuration time.
-pub const MIN_TWAP_WINDOW: u64 = 1800; // [seconds]
-/// Period used by the `spot_deviation` monitoring view as a proxy for the spot price.
-pub const SPOT_TWAP_WINDOW: u64 = 60; // [seconds]
-pub const TWO_POW_128: u256 = 340282366920938463463374607431768211456;
 /// Upper bound on any decimals value the router exponentiates. Every `pow_10` argument on the price
 /// path comes from a source-reported `decimals`, and `10^n` overflows `u256` for `n >= 78` — a panic
 /// inside `price()`, which the non-reverting guarantee does not permit. Cached decimals are bounded
-/// at configuration time; the decimals a Pragma response carries are bounded at read time. The bound
-/// also keeps `TWO_POW_128 * 10^n` and `SCALE * 10^n` inside `u256` for the Ekubo normalisation.
+/// at configuration time; the decimals a Pragma response carries are bounded at read time.
 pub const MAX_DECIMALS: u8 = 30;
 
 #[derive(PartialEq, Copy, Drop, Serde, Default, starknet::Store)]
@@ -23,10 +17,10 @@ pub enum PriceRouteKind {
     Chainlink,
     /// base leg × on-chain ERC-4626 conversion rate
     Scaled,
-    /// geomean TWAP from the Ekubo oracle extension, always composed with `quote_asset`
-    EkuboTwap,
     /// legacy path, retained for assets without an acceptable route; spot only, no TWAP
     Pragma,
+    // The Ekubo TWAP kind is deferred from v1 (Oracle_Redesign.md §5). If it returns, append it here:
+    // a variant inserted before `Pragma` would change how every stored `Pragma` route decodes.
 }
 
 #[derive(PartialEq, Copy, Drop, Serde, starknet::Store)]
@@ -64,27 +58,11 @@ pub struct ScaledConfig {
     pub max_rate: u128,
 }
 
-#[derive(PartialEq, Copy, Drop, Serde, starknet::Store)]
-pub struct EkuboConfig {
-    pub oracle_extension: ContractAddress,
-    /// the pool's other token; MUST be non-zero — a pool ratio is never a USD price
-    pub quote_asset: ContractAddress,
-    /// derived at configuration time
-    pub base_decimals: u8,
-    /// derived at configuration time
-    pub quote_decimals: u8,
-    /// [seconds] >= MIN_TWAP_WINDOW
-    pub window: u64,
-    /// [SCALE] advisory bound, reported by `spot_deviation`, never invalidating
-    pub max_spot_deviation: u128,
-}
-
 #[starknet::interface]
 pub trait IOracleV2<TContractState> {
     fn route_kind(self: @TContractState, asset: ContractAddress) -> PriceRouteKind;
     fn chainlink_config(self: @TContractState, asset: ContractAddress) -> ChainlinkConfig;
     fn scaled_config(self: @TContractState, asset: ContractAddress) -> ScaledConfig;
-    fn ekubo_config(self: @TContractState, asset: ContractAddress) -> EkuboConfig;
     fn pragma_config(self: @TContractState, asset: ContractAddress) -> OracleConfig;
     fn pragma_oracle(self: @TContractState) -> ContractAddress;
     fn route_timelock(self: @TContractState) -> u64;
@@ -96,10 +74,6 @@ pub trait IOracleV2<TContractState> {
     fn price_terminal(self: @TContractState, asset: ContractAddress) -> AssetPrice;
     /// [SCALE] conversion rate of a `Scaled` route and whether it is within its bounds
     fn conversion_rate(self: @TContractState, asset: ContractAddress) -> (u256, bool);
-    /// [SCALE] geomean price of an `EkuboTwap` asset in its quote token over `period`
-    fn twap(self: @TContractState, asset: ContractAddress, period: u64) -> (u256, bool);
-    /// [SCALE] deviation of the short window TWAP from the configured window; monitoring only
-    fn spot_deviation(self: @TContractState, asset: ContractAddress) -> (u256, bool);
     /// Pragma config read only by `reference_price` and `reference_deviation`, never by `price()`
     fn reference_pragma_config(self: @TContractState, asset: ContractAddress) -> OracleConfig;
     /// independent Pragma price of `asset`; monitoring only, never used to price a position
@@ -109,12 +83,10 @@ pub trait IOracleV2<TContractState> {
 
     fn add_chainlink_asset(ref self: TContractState, asset: ContractAddress, config: ChainlinkConfig);
     fn add_scaled_asset(ref self: TContractState, asset: ContractAddress, config: ScaledConfig);
-    fn add_ekubo_asset(ref self: TContractState, asset: ContractAddress, config: EkuboConfig);
     fn add_pragma_asset(ref self: TContractState, asset: ContractAddress, config: OracleConfig);
 
     fn propose_chainlink_route(ref self: TContractState, asset: ContractAddress, config: ChainlinkConfig);
     fn propose_scaled_route(ref self: TContractState, asset: ContractAddress, config: ScaledConfig);
-    fn propose_ekubo_route(ref self: TContractState, asset: ContractAddress, config: EkuboConfig);
     fn propose_pragma_route(ref self: TContractState, asset: ContractAddress, config: OracleConfig);
     /// deactivates `asset`: its price becomes `{ value: 0, is_valid: false }` once applied, while
     /// its typed config stays in place
@@ -160,13 +132,12 @@ pub mod OracleV2 {
     use vesu::math::pow_10;
     use vesu::oracle::{IOracle, OracleConfig, assert_oracle_config};
     use vesu::oracle_v2::{
-        ChainlinkConfig, EkuboConfig, IOracleV2, IOracleV2Dispatcher, IOracleV2DispatcherTrait, MAX_DECIMALS,
-        MIN_TWAP_WINDOW, PriceRouteKind, SPOT_TWAP_WINDOW, ScaledConfig, TWO_POW_128,
+        ChainlinkConfig, IOracleV2, IOracleV2Dispatcher, IOracleV2DispatcherTrait, MAX_DECIMALS, PriceRouteKind,
+        ScaledConfig,
     };
     use vesu::pool::{IEICDispatcherTrait, IEICLibraryDispatcher};
     use vesu::units::SCALE;
     use vesu::vendor::chainlink::{IChainlinkAggregatorDispatcher, IChainlinkAggregatorDispatcherTrait, Round};
-    use vesu::vendor::ekubo::{IEkuboOracleDispatcher, IEkuboOracleDispatcherTrait};
     use vesu::vendor::erc20::{IERC20MetadataDispatcher, IERC20MetadataDispatcherTrait};
     use vesu::vendor::erc4626::{IERC4626Dispatcher, IERC4626DispatcherTrait};
     use vesu::vendor::pragma::{DataType, PragmaPricesResponse};
@@ -179,7 +150,6 @@ pub mod OracleV2 {
         routes: Map<ContractAddress, PriceRouteKind>,
         chainlink_configs: Map<ContractAddress, ChainlinkConfig>,
         scaled_configs: Map<ContractAddress, ScaledConfig>,
-        ekubo_configs: Map<ContractAddress, EkuboConfig>,
         pragma_configs: Map<ContractAddress, OracleConfig>,
         // asset -> Pragma config read only by the monitoring views `reference_price` and
         // `reference_deviation`, so an independent source can be watched against the routed one
@@ -192,7 +162,6 @@ pub mod OracleV2 {
         pending_etas: Map<ContractAddress, u64>,
         pending_chainlink_configs: Map<ContractAddress, ChainlinkConfig>,
         pending_scaled_configs: Map<ContractAddress, ScaledConfig>,
-        pending_ekubo_configs: Map<ContractAddress, EkuboConfig>,
         pending_pragma_configs: Map<ContractAddress, OracleConfig>,
         // delay applied to any change of an already configured route
         route_timelock: u64,
@@ -230,14 +199,6 @@ pub mod OracleV2 {
         pub asset: ContractAddress,
         pub pending: bool,
         pub config: ScaledConfig,
-    }
-
-    #[derive(Drop, starknet::Event)]
-    pub struct SetEkuboConfig {
-        #[key]
-        pub asset: ContractAddress,
-        pub pending: bool,
-        pub config: EkuboConfig,
     }
 
     #[derive(Drop, starknet::Event)]
@@ -308,7 +269,6 @@ pub mod OracleV2 {
         SetRoute: SetRoute,
         SetChainlinkConfig: SetChainlinkConfig,
         SetScaledConfig: SetScaledConfig,
-        SetEkuboConfig: SetEkuboConfig,
         SetPragmaConfig: SetPragmaConfig,
         SetReferencePragmaConfig: SetReferencePragmaConfig,
         ProposeRouteChange: ProposeRouteChange,
@@ -361,17 +321,6 @@ pub mod OracleV2 {
             max_growth_per_second: 0,
             min_rate_ratio: 0,
             max_rate: 0,
-        }
-    }
-
-    fn zero_ekubo_config() -> EkuboConfig {
-        EkuboConfig {
-            oracle_extension: Zero::zero(),
-            quote_asset: Zero::zero(),
-            base_decimals: 0,
-            quote_decimals: 0,
-            window: 0,
-            max_spot_deviation: 0,
         }
     }
 
@@ -474,71 +423,12 @@ pub mod OracleV2 {
             rate >= lower && rate <= upper
         }
 
-        /// Geometric mean price of `asset` in its quote token over `period`, normalised to SCALE.
-        fn ekubo_ratio(self: @ContractState, asset: ContractAddress, config: EkuboConfig, period: u64) -> (u256, bool) {
-            let mut history_calldata = array![];
-            Serde::serialize(@asset, ref history_calldata);
-            Serde::serialize(@config.quote_asset, ref history_calldata);
-            let history_response =
-                match safe_call(
-                    config.oracle_extension, selector!("get_earliest_observation_time"), history_calldata.span(),
-                ) {
-                Option::Some(response) => response,
-                Option::None => { return (0, false); },
-            };
-            let mut history_span = history_response;
-            // the extension answers `Option<u64>`: `None` means it tracks no observations for this
-            // pair at all. Reading the response as a bare `u64` would pick up the variant tag.
-            let earliest = match Serde::<Option<u64>>::deserialize(ref history_span) {
-                Option::Some(observation) => match observation {
-                    Option::Some(earliest) => earliest,
-                    Option::None => { return (0, false); },
-                },
-                Option::None => { return (0, false); },
-            };
-
-            // insufficient history: never shorten the window silently
-            let block_timestamp = get_block_timestamp();
-            if earliest == 0 || earliest + period > block_timestamp {
-                return (0, false);
-            }
-
-            let mut calldata = array![];
-            Serde::serialize(@asset, ref calldata);
-            Serde::serialize(@config.quote_asset, ref calldata);
-            Serde::serialize(@period, ref calldata);
-            let response =
-                match safe_call(config.oracle_extension, selector!("get_price_x128_over_last"), calldata.span()) {
-                Option::Some(response) => response,
-                Option::None => { return (0, false); },
-            };
-            let mut span = response;
-            let price_x128 = match Serde::<u256>::deserialize(ref span) {
-                Option::Some(price_x128) => price_x128,
-                Option::None => { return (0, false); },
-            };
-
-            // Raw token ratio scaled by 2^128 -> SCALE and adjusted for the tokens' decimals in a
-            // single full-width mul_div. Truncating to SCALE first and adjusting afterwards would
-            // cap the relative precision at 1 / (price * 10^quote_decimals / 10^base_decimals),
-            // which for an 18 decimal token quoted against a 6 decimal one loses a percent of the
-            // price at the low end. `MAX_DECIMALS` keeps both products inside u256.
-            let ratio = u256_mul_div(
-                price_x128,
-                SCALE * pow_10(config.base_decimals.into()),
-                TWO_POW_128 * pow_10(config.quote_decimals.into()),
-                Rounding::Floor,
-            );
-
-            (ratio, ratio != 0)
-        }
-
         /// Legacy Pragma path: the aggregated spot answer, with isolated reads.
         ///
         /// There is no TWAP branch. `oracle.cairo` optionally routes through the summary-stats
         /// contract's `calculate_twap`, and that is deliberately not reproduced here: it is a second
         /// external contract and a second set of failure modes on the read path, for a smoothing
-        /// window whose job the `EkuboTwap` kind now does with a source the router can reason about.
+        /// window no listed asset uses (Oracle_Redesign.md §10, step 1).
         /// `start_time_offset` and `time_window` are therefore rejected at configuration time rather
         /// than ignored, so a TWAP-shaped config cannot silently resolve to spot.
         ///
@@ -620,14 +510,6 @@ pub mod OracleV2 {
                     let (rate, rate_is_valid) = self.conversion_rate_of(config);
                     self.compose(rate, rate_is_valid, config.base_asset)
                 },
-                PriceRouteKind::EkuboTwap => {
-                    if terminal_only {
-                        return invalid();
-                    }
-                    let config = self.ekubo_configs.read(asset);
-                    let (ratio, ratio_is_valid) = self.ekubo_ratio(asset, config, config.window);
-                    self.compose(ratio, ratio_is_valid, config.quote_asset)
-                },
             }
         }
 
@@ -698,32 +580,6 @@ pub mod OracleV2 {
             }
         }
 
-        /// Fills in the derived fields of an Ekubo config and validates the rest.
-        fn validated_ekubo_config(self: @ContractState, asset: ContractAddress, config: EkuboConfig) -> EkuboConfig {
-            assert!(config.oracle_extension.is_non_zero(), "invalid-zero-oracle-extension");
-            // a pool ratio is never a USD price: there is no terminal Ekubo route
-            assert!(config.quote_asset.is_non_zero(), "invalid-zero-quote-asset");
-            assert!(config.quote_asset != asset, "self-referential-quote-asset");
-            self.assert_terminal_route(config.quote_asset);
-            assert!(config.window >= MIN_TWAP_WINDOW, "twap-window-too-short");
-
-            // Read the extension once here, with an ordinary dispatcher. A call to an address with
-            // no class deployed is not recoverable at the syscall level, so `safe_call` on the read
-            // path cannot degrade it to an invalid price — it would revert every `price()` call.
-            // Probing at write time is what keeps such an address out of a route in the first place.
-            let earliest = IEkuboOracleDispatcher { contract_address: config.oracle_extension }
-                .get_earliest_observation_time(asset, config.quote_asset);
-            // a pool with no observations yet is a valid state; the read path reports it invalid
-            let _ = earliest;
-
-            let base_decimals = IERC20MetadataDispatcher { contract_address: asset }.decimals();
-            let quote_decimals = IERC20MetadataDispatcher { contract_address: config.quote_asset }.decimals();
-            assert!(base_decimals <= MAX_DECIMALS, "base-decimals-out-of-range");
-            assert!(quote_decimals <= MAX_DECIMALS, "quote-decimals-out-of-range");
-
-            EkuboConfig { base_decimals, quote_decimals, ..config }
-        }
-
         fn set_route(ref self: ContractState, asset: ContractAddress, kind: PriceRouteKind) {
             self.routes.write(asset, kind);
             self.emit(SetRoute { asset, kind });
@@ -765,7 +621,6 @@ pub mod OracleV2 {
                 PriceRouteKind::None => {},
                 PriceRouteKind::Chainlink => self.pending_chainlink_configs.write(asset, zero_chainlink_config()),
                 PriceRouteKind::Scaled => self.pending_scaled_configs.write(asset, zero_scaled_config()),
-                PriceRouteKind::EkuboTwap => self.pending_ekubo_configs.write(asset, zero_ekubo_config()),
                 PriceRouteKind::Pragma => self.pending_pragma_configs.write(asset, zero_pragma_config()),
             }
         }
@@ -822,10 +677,6 @@ pub mod OracleV2 {
             self.scaled_configs.read(asset)
         }
 
-        fn ekubo_config(self: @ContractState, asset: ContractAddress) -> EkuboConfig {
-            self.ekubo_configs.read(asset)
-        }
-
         fn pragma_config(self: @ContractState, asset: ContractAddress) -> OracleConfig {
             self.pragma_configs.read(asset)
         }
@@ -851,31 +702,6 @@ pub mod OracleV2 {
                 return (0, false);
             }
             self.conversion_rate_of(self.scaled_configs.read(asset))
-        }
-
-        fn twap(self: @ContractState, asset: ContractAddress, period: u64) -> (u256, bool) {
-            if self.routes.read(asset) != PriceRouteKind::EkuboTwap {
-                return (0, false);
-            }
-            self.ekubo_ratio(asset, self.ekubo_configs.read(asset), period)
-        }
-
-        fn spot_deviation(self: @ContractState, asset: ContractAddress) -> (u256, bool) {
-            if self.routes.read(asset) != PriceRouteKind::EkuboTwap {
-                return (0, false);
-            }
-            let config = self.ekubo_configs.read(asset);
-            let (window_ratio, window_is_valid) = self.ekubo_ratio(asset, config, config.window);
-            let (spot_ratio, spot_is_valid) = self.ekubo_ratio(asset, config, SPOT_TWAP_WINDOW);
-            if !window_is_valid || !spot_is_valid || window_ratio == 0 {
-                return (0, false);
-            }
-            let delta = if spot_ratio > window_ratio {
-                spot_ratio - window_ratio
-            } else {
-                window_ratio - spot_ratio
-            };
-            (u256_mul_div(delta, SCALE, window_ratio, Rounding::Floor), true)
         }
 
         fn reference_pragma_config(self: @ContractState, asset: ContractAddress) -> OracleConfig {
@@ -932,15 +758,6 @@ pub mod OracleV2 {
             self.set_route(asset, PriceRouteKind::Scaled);
         }
 
-        fn add_ekubo_asset(ref self: ContractState, asset: ContractAddress, config: EkuboConfig) {
-            self.assert_manager();
-            self.assert_unrouted(asset);
-            let config = self.validated_ekubo_config(asset, config);
-            self.ekubo_configs.write(asset, config);
-            self.emit(SetEkuboConfig { asset, pending: false, config });
-            self.set_route(asset, PriceRouteKind::EkuboTwap);
-        }
-
         fn add_pragma_asset(ref self: ContractState, asset: ContractAddress, config: OracleConfig) {
             self.assert_manager();
             self.assert_unrouted(asset);
@@ -964,14 +781,6 @@ pub mod OracleV2 {
             self.pending_scaled_configs.write(asset, config);
             self.propose(asset, PriceRouteKind::Scaled);
             self.emit(SetScaledConfig { asset, pending: true, config });
-        }
-
-        fn propose_ekubo_route(ref self: ContractState, asset: ContractAddress, config: EkuboConfig) {
-            self.assert_manager();
-            let config = self.validated_ekubo_config(asset, config);
-            self.pending_ekubo_configs.write(asset, config);
-            self.propose(asset, PriceRouteKind::EkuboTwap);
-            self.emit(SetEkuboConfig { asset, pending: true, config });
         }
 
         fn propose_pragma_route(ref self: ContractState, asset: ContractAddress, config: OracleConfig) {
@@ -1014,11 +823,6 @@ pub mod OracleV2 {
                     // ceiling, which the staged config was only checked against at proposal time.
                     let config = self.write_anchor(asset, self.pending_scaled_configs.read(asset));
                     self.emit(SetScaledConfig { asset, pending: false, config });
-                },
-                PriceRouteKind::EkuboTwap => {
-                    let config = self.pending_ekubo_configs.read(asset);
-                    self.ekubo_configs.write(asset, config);
-                    self.emit(SetEkuboConfig { asset, pending: false, config });
                 },
                 PriceRouteKind::Pragma => {
                     let config = self.pending_pragma_configs.read(asset);

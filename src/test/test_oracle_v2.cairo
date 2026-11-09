@@ -13,13 +13,11 @@ mod TestOracleV2 {
         Amount, AmountDenomination, AssetParams, LiquidatePositionParams, ModifyPositionParams, PairConfig,
     };
     use vesu::interest_rate_model::InterestRateConfig;
-    use vesu::math::pow_10;
     use vesu::oracle::{
         IOracleDispatcher, IOracleDispatcherTrait, IPragmaOracleDispatcher, IPragmaOracleDispatcherTrait, OracleConfig,
     };
     use vesu::oracle_v2::{
-        ChainlinkConfig, EkuboConfig, IOracleV2Dispatcher, IOracleV2DispatcherTrait, MIN_TWAP_WINDOW, OracleV2,
-        PriceRouteKind, SPOT_TWAP_WINDOW, ScaledConfig, TWO_POW_128,
+        ChainlinkConfig, IOracleV2Dispatcher, IOracleV2DispatcherTrait, OracleV2, PriceRouteKind, ScaledConfig,
     };
     use vesu::pool::{IPoolDispatcher, IPoolDispatcherTrait};
     // the summary-stats contract is still a constructor argument of the *legacy* oracle, which the
@@ -29,8 +27,7 @@ mod TestOracleV2 {
     };
     use vesu::test::mock_oracle_v2::{
         IMockChainlinkFeedDispatcher, IMockChainlinkFeedDispatcherTrait, IMockERC4626Dispatcher,
-        IMockERC4626DispatcherTrait, IMockEkuboOracleDispatcher, IMockEkuboOracleDispatcherTrait,
-        IMockOracleV2UpgradeDispatcher, IMockOracleV2UpgradeDispatcherTrait, IMockWrapperTokenDispatcher,
+        IMockERC4626DispatcherTrait, IMockOracleV2UpgradeDispatcher, IMockOracleV2UpgradeDispatcherTrait, IMockWrapperTokenDispatcher,
         IMockWrapperTokenDispatcherTrait,
     };
     use vesu::test::setup_v2::{deploy_asset_with_decimals, deploy_contract, deploy_with_args};
@@ -41,8 +38,7 @@ mod TestOracleV2 {
     const START_TIME: u64 = 1_000_000;
     const PRAGMA_KEY: felt252 = 'ASSET/USD';
 
-    /// The Ekubo legs are computed from a 2^128 scaled pool ratio, so a floor rounding of a few
-    /// wei is expected; the fixtures use binary fractions where an exact assertion is possible.
+    /// For values derived through floor-rounded arithmetic, where a few wei of difference is expected.
     fn assert_approx(actual: u256, expected: u256, tolerance: u256, message: ByteArray) {
         let delta = if actual > expected {
             actual - expected
@@ -122,17 +118,6 @@ mod TestOracleV2 {
         }
     }
 
-    fn ekubo_config(extension: ContractAddress, quote_asset: ContractAddress, window: u64) -> EkuboConfig {
-        EkuboConfig {
-            oracle_extension: extension,
-            quote_asset,
-            base_decimals: 0,
-            quote_decimals: 0,
-            window,
-            max_spot_deviation: 10 * PERCENT.try_into().unwrap(),
-        }
-    }
-
     fn add_chainlink(env: Env, asset: ContractAddress, config: ChainlinkConfig) {
         cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
         env.oracle.add_chainlink_asset(asset, config);
@@ -141,11 +126,6 @@ mod TestOracleV2 {
     fn add_scaled(env: Env, asset: ContractAddress, config: ScaledConfig) {
         cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
         env.oracle.add_scaled_asset(asset, config);
-    }
-
-    fn add_ekubo(env: Env, asset: ContractAddress, config: EkuboConfig) {
-        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
-        env.oracle.add_ekubo_asset(asset, config);
     }
 
     fn add_pragma(env: Env, asset: ContractAddress, config: OracleConfig) {
@@ -422,43 +402,9 @@ mod TestOracleV2 {
     // Per-leg validation. `compose` is `ratio_is_valid && quote.is_valid && value != 0`, and the two
     // legs are checked by different code against different parameters: the ratio leg by its own kind's
     // rules, the quote leg by `price_terminal` running the quote asset's own full check set. Each of
-    // the three composite kinds therefore needs both directions exercised, or a leg whose checks are
+    // the composite kinds therefore needs both directions exercised, or a leg whose checks are
     // silently skipped would still look correct in every other test.
     // ------------------------------------------------------------------------------------------
-
-    /// The EkuboTwap quote leg. `test_ekubo_over_non_terminal_quote_is_invalid` covers a quote asset
-    /// that is the wrong *shape*; this covers one that is the right shape and simply failing, which is
-    /// the case that actually happens in production.
-    #[test]
-    fn test_ekubo_invalid_quote_leg_invalidates_price() {
-        let env = setup();
-        let (eth, eth_feed) = setup_usd_asset(env, 18, 300_000_000_000);
-        let asset = deploy_asset_with_decimals(alice(), 18).contract_address;
-        let extension = IMockEkuboOracleDispatcher { contract_address: deploy_contract("MockEkuboOracle") };
-        extension.set_earliest_observation_time(START_TIME - 2 * MIN_TWAP_WINDOW);
-        extension.set_price_x128(MIN_TWAP_WINDOW, TWO_POW_128 / 1024);
-        add_ekubo(env, asset, ekubo_config(extension.contract_address, eth, MIN_TWAP_WINDOW));
-        assert!(env.price_oracle.price(asset).is_valid, "price should start out valid");
-
-        // the TWAP leg is untouched and still perfectly valid on its own
-        eth_feed.set_updated_at(START_TIME - 7200);
-        let (ratio, ratio_is_valid) = env.oracle.twap(asset, MIN_TWAP_WINDOW);
-        assert!(ratio_is_valid && ratio == SCALE / 1024, "the ratio leg must be unaffected");
-
-        let price = env.price_oracle.price(asset);
-        assert!(!price.is_valid, "a stale quote leg must invalidate the composed price");
-        // a stale leg still surfaces its last value, so the composed value is non-zero here — what
-        // section 3.3 forbids is it ever being the *bare ratio*, i.e. a pool ratio read as a USD price
-        assert!(price.value != ratio, "the bare TWAP ratio must never be reported as a USD price");
-        assert!(price.value == ratio * env.price_oracle.price(eth).value / SCALE, "composition still applies");
-
-        // a zero-answer quote leg fails a different check on the same leg, and does zero the value
-        eth_feed.set_updated_at(START_TIME);
-        eth_feed.set_answer(0);
-        let price = env.price_oracle.price(asset);
-        assert!(!price.is_valid, "a zero quote leg must invalidate the composed price");
-        assert!(price.value == 0, "a zero quote leg must not report a value");
-    }
 
     /// Both legs of a composed *Chainlink* route, deterministically. Each leg carries its own
     /// `max_staleness`, so the two are checked against different bounds — a composite that inherited
@@ -502,8 +448,8 @@ mod TestOracleV2 {
     }
 
     /// A quote asset that is deactivated (§7) prices `{ 0, false }`, so every composite standing on it
-    /// must go invalid rather than read through to a zero. Covered for all three composite kinds at
-    /// once, since they share `compose`.
+    /// must go invalid rather than read through to a zero. Covered for both composite kinds at once,
+    /// since they share `compose`.
     #[test]
     fn test_deactivating_a_quote_asset_invalidates_every_composite_on_it() {
         let env = setup();
@@ -516,19 +462,12 @@ mod TestOracleV2 {
             env, scaled_asset, scaled_config(base, scaled_asset, 1_000_000_000_000, 2 * SCALE.try_into().unwrap()),
         );
 
-        // an EkuboTwap route quoted in `base`
-        let ekubo_asset = deploy_asset_with_decimals(alice(), 18).contract_address;
-        let extension = IMockEkuboOracleDispatcher { contract_address: deploy_contract("MockEkuboOracle") };
-        extension.set_earliest_observation_time(START_TIME - 2 * MIN_TWAP_WINDOW);
-        extension.set_price_x128(MIN_TWAP_WINDOW, TWO_POW_128 / 1024);
-        add_ekubo(env, ekubo_asset, ekubo_config(extension.contract_address, base, MIN_TWAP_WINDOW));
-
         // a composed Chainlink route quoted in `base`
         let chainlink_asset = deploy_asset_with_decimals(alice(), 18).contract_address;
         let ratio_feed = deploy_feed(8, 120_000_000);
         add_chainlink(env, chainlink_asset, chainlink_config(ratio_feed.contract_address, 3600, base));
 
-        for asset in array![scaled_asset, ekubo_asset, chainlink_asset] {
+        for asset in array![scaled_asset, chainlink_asset] {
             assert!(env.price_oracle.price(asset).is_valid, "every composite must start out valid");
         }
 
@@ -539,7 +478,7 @@ mod TestOracleV2 {
         env.oracle.apply_route_change(base);
         assert!(!env.price_oracle.price(base).is_valid, "the quote asset is deactivated");
 
-        for asset in array![scaled_asset, ekubo_asset, chainlink_asset] {
+        for asset in array![scaled_asset, chainlink_asset] {
             let price = env.price_oracle.price(asset);
             assert!(!price.is_valid, "a composite over a deactivated quote asset must be invalid");
             assert!(price.value == 0, "must not fall back to the bare ratio");
@@ -577,25 +516,6 @@ mod TestOracleV2 {
         assert!(price.value == 0, "must not fall back to the bare ratio");
         // the underlying itself still prices, one level of composition is allowed
         assert!(env.price_oracle.price(underlying).is_valid, "one level of composition must still work");
-    }
-
-    #[test]
-    fn test_ekubo_over_non_terminal_quote_is_invalid() {
-        let env = setup();
-        let (quote, quote_feed) = setup_usd_asset(env, 18, 300_000_000_000);
-        let (usd_asset, _) = setup_usd_asset(env, 18, 100_000_000);
-        let asset = deploy_asset_with_decimals(alice(), 18).contract_address;
-        let extension = IMockEkuboOracleDispatcher { contract_address: deploy_contract("MockEkuboOracle") };
-        extension.set_earliest_observation_time(START_TIME - 2 * MIN_TWAP_WINDOW);
-        extension.set_price_x128(MIN_TWAP_WINDOW, TWO_POW_128 / 1024);
-        add_ekubo(env, asset, ekubo_config(extension.contract_address, quote, MIN_TWAP_WINDOW));
-        assert!(env.price_oracle.price(asset).is_valid, "price should start out valid");
-
-        make_composite(env, quote, quote_feed.contract_address, usd_asset);
-
-        let price = env.price_oracle.price(asset);
-        assert!(!price.is_valid, "a non-terminal quote leg must invalidate the price");
-        assert!(price.value == 0, "must not fall back to the bare TWAP ratio");
     }
 
     /// The third composite kind. A `Chainlink` route is terminal or composite depending on its
@@ -670,15 +590,6 @@ mod TestOracleV2 {
     // ------------------------------------------------------------------------------------------
     // §11.5 Quote leg mandatory
     // ------------------------------------------------------------------------------------------
-
-    #[test]
-    #[should_panic(expected: "invalid-zero-quote-asset")]
-    fn test_ekubo_route_requires_quote_asset() {
-        let env = setup();
-        let asset = deploy_asset_with_decimals(alice(), 18).contract_address;
-        let extension = IMockEkuboOracleDispatcher { contract_address: deploy_contract("MockEkuboOracle") };
-        add_ekubo(env, asset, ekubo_config(extension.contract_address, Zero::zero(), MIN_TWAP_WINDOW));
-    }
 
     #[test]
     #[should_panic(expected: "invalid-zero-base-asset")]
@@ -912,15 +823,6 @@ mod TestOracleV2 {
     }
 
     #[test]
-    #[should_panic(expected: "invalid-zero-oracle-extension")]
-    fn test_ekubo_route_requires_an_extension() {
-        let env = setup();
-        let (eth, _) = setup_usd_asset(env, 18, 300_000_000_000);
-        let asset = deploy_asset_with_decimals(alice(), 18).contract_address;
-        add_ekubo(env, asset, ekubo_config(Zero::zero(), eth, MIN_TWAP_WINDOW));
-    }
-
-    #[test]
     #[should_panic(expected: "self-referential-base-asset")]
     fn test_scaled_route_rejects_a_self_referential_base_asset() {
         let env = setup();
@@ -984,28 +886,6 @@ mod TestOracleV2 {
             wrapper.contract_address,
             scaled_config(underlying, wrapper.contract_address, 1_000_000_000_000, 2 * SCALE.try_into().unwrap()),
         );
-    }
-
-    #[test]
-    #[should_panic(expected: "base-decimals-out-of-range")]
-    fn test_ekubo_route_rejects_wide_base_decimals() {
-        let env = setup();
-        let (eth, _) = setup_usd_asset(env, 18, 300_000_000_000);
-        let asset = deploy_wide_token(100);
-        let extension = IMockEkuboOracleDispatcher { contract_address: deploy_contract("MockEkuboOracle") };
-        add_ekubo(env, asset, ekubo_config(extension.contract_address, eth, MIN_TWAP_WINDOW));
-    }
-
-    #[test]
-    #[should_panic(expected: "quote-decimals-out-of-range")]
-    fn test_ekubo_route_rejects_wide_quote_decimals() {
-        let env = setup();
-        let quote = deploy_wide_token(100);
-        let feed = deploy_feed(8, 100_000_000);
-        add_chainlink(env, quote, chainlink_config(feed.contract_address, 3600, Zero::zero()));
-        let asset = deploy_asset_with_decimals(alice(), 18).contract_address;
-        let extension = IMockEkuboOracleDispatcher { contract_address: deploy_contract("MockEkuboOracle") };
-        add_ekubo(env, asset, ekubo_config(extension.contract_address, quote, MIN_TWAP_WINDOW));
     }
 
     /// The constructor's own message is wrapped by the deployment failure, so these three assert on
@@ -1404,133 +1284,8 @@ mod TestOracleV2 {
     }
 
     // ------------------------------------------------------------------------------------------
-    // §11.8 Ekubo leg
-    // ------------------------------------------------------------------------------------------
-
-    fn setup_ekubo(env: Env, window: u64) -> (ContractAddress, IMockEkuboOracleDispatcher) {
-        let (eth, _) = setup_usd_asset(env, 18, 300_000_000_000);
-        let asset = deploy_asset_with_decimals(alice(), 18).contract_address;
-        let extension = IMockEkuboOracleDispatcher { contract_address: deploy_contract("MockEkuboOracle") };
-        extension.set_earliest_observation_time(START_TIME - 2 * window);
-        // 1 unit of the asset = 1/1024 ETH, a binary fraction so the scaling is exact
-        extension.set_price_x128(window, TWO_POW_128 / 1024);
-        add_ekubo(env, asset, ekubo_config(extension.contract_address, eth, window));
-        (asset, extension)
-    }
-
-    #[test]
-    fn test_ekubo_twap_composes_with_the_quote_leg() {
-        let env = setup();
-        let (asset, _) = setup_ekubo(env, MIN_TWAP_WINDOW);
-
-        let (ratio, is_valid) = env.oracle.twap(asset, MIN_TWAP_WINDOW);
-        assert!(ratio == SCALE / 1024, "TWAP ratio not normalised to SCALE");
-        assert!(is_valid, "TWAP should be valid");
-
-        // 1/1024 ETH at $3000
-        let price = env.price_oracle.price(asset);
-        assert!(price.value == 3000 * SCALE / 1024, "TWAP not composed with ETH/USD");
-        assert!(price.is_valid, "composed price should be valid");
-    }
-
-    #[test]
-    fn test_ekubo_insufficient_history_is_invalid() {
-        let env = setup();
-        let (asset, extension) = setup_ekubo(env, MIN_TWAP_WINDOW);
-
-        // the extension only has observations from inside the window
-        extension.set_earliest_observation_time(START_TIME - MIN_TWAP_WINDOW + 1);
-        let price = env.price_oracle.price(asset);
-        assert!(!price.is_valid, "insufficient history must be invalid");
-        assert!(price.value == 0, "the window must not be silently shortened");
-
-        // exactly one full window of history is enough
-        extension.set_earliest_observation_time(START_TIME - MIN_TWAP_WINDOW);
-        assert!(env.price_oracle.price(asset).is_valid, "a full window of history should be valid");
-    }
-
-    #[test]
-    fn test_ekubo_decimals_normalisation() {
-        let env = setup();
-        // 6 decimal quote asset: the raw pool ratio has to be adjusted by both tokens' decimals
-        let quote = deploy_asset_with_decimals(alice(), 6).contract_address;
-        let quote_feed = deploy_feed(8, 100_000_000);
-        add_chainlink(env, quote, chainlink_config(quote_feed.contract_address, 3600, Zero::zero()));
-
-        let asset = deploy_asset_with_decimals(alice(), 18).contract_address;
-        let extension = IMockEkuboOracleDispatcher { contract_address: deploy_contract("MockEkuboOracle") };
-        extension.set_earliest_observation_time(START_TIME - 2 * MIN_TWAP_WINDOW);
-        // 2 raw quote units per raw base unit -> 2 * 10^18 / 10^6 = 2e12 whole quote per whole base
-        extension.set_price_x128(MIN_TWAP_WINDOW, 2 * TWO_POW_128);
-        add_ekubo(env, asset, ekubo_config(extension.contract_address, quote, MIN_TWAP_WINDOW));
-
-        let (ratio, _) = env.oracle.twap(asset, MIN_TWAP_WINDOW);
-        assert!(ratio == 2 * SCALE * pow_10(12), "decimals not applied to the pool ratio");
-    }
-
-    #[test]
-    fn test_ekubo_spot_deviation_is_reported_not_enforced() {
-        let env = setup();
-        let (asset, extension) = setup_ekubo(env, MIN_TWAP_WINDOW);
-
-        // short window 20% above the configured window
-        extension.set_price_x128(SPOT_TWAP_WINDOW, TWO_POW_128 * 12 / 10240);
-        let (deviation, is_valid) = env.oracle.spot_deviation(asset);
-        assert!(is_valid, "deviation should be computable");
-        assert_approx(deviation, 20 * PERCENT, 1_000_000, "deviation incorrectly computed");
-
-        // ... and the price stays valid: an invalidating rule here would be a griefing vector
-        assert!(env.price_oracle.price(asset).is_valid, "spot deviation must not invalidate the price");
-        assert!(env.price_oracle.price(asset).value == 3000 * SCALE / 1024, "the TWAP must still be reported");
-    }
-
-    #[test]
-    #[should_panic(expected: "twap-window-too-short")]
-    fn test_ekubo_window_floor_enforced() {
-        let env = setup();
-        let (eth, _) = setup_usd_asset(env, 18, 300_000_000_000);
-        let asset = deploy_asset_with_decimals(alice(), 18).contract_address;
-        let extension = IMockEkuboOracleDispatcher { contract_address: deploy_contract("MockEkuboOracle") };
-        add_ekubo(env, asset, ekubo_config(extension.contract_address, eth, MIN_TWAP_WINDOW - 1));
-    }
-
-    // ------------------------------------------------------------------------------------------
     // Remaining read-path branches
     // ------------------------------------------------------------------------------------------
-
-    #[test]
-    fn test_ekubo_extension_without_observations_is_invalid() {
-        let env = setup();
-        let (asset, extension) = setup_ekubo(env, MIN_TWAP_WINDOW);
-        // distinct from insufficient history: the extension tracks nothing for this pair at all
-        extension.set_earliest_observation_time(0);
-        let price = env.price_oracle.price(asset);
-        assert!(!price.is_valid && price.value == 0, "an untracked pair must be invalid");
-    }
-
-    #[test]
-    fn test_ekubo_zero_ratio_is_invalid() {
-        let env = setup();
-        let (asset, extension) = setup_ekubo(env, MIN_TWAP_WINDOW);
-        extension.set_price_x128(MIN_TWAP_WINDOW, 0);
-        let (ratio, is_valid) = env.oracle.twap(asset, MIN_TWAP_WINDOW);
-        assert!(!is_valid && ratio == 0, "a zero pool ratio must be invalid");
-        assert!(!env.price_oracle.price(asset).is_valid, "a zero pool ratio must not price");
-    }
-
-    #[test]
-    fn test_panicking_ekubo_extension_is_invalid_not_reverting() {
-        let env = setup();
-        let (asset, extension) = setup_ekubo(env, MIN_TWAP_WINDOW);
-        extension.set_should_panic(true);
-        let price = env.price_oracle.price(asset);
-        assert!(!price.is_valid && price.value == 0, "a panicking extension must be reported invalid");
-        // the monitoring views degrade the same way rather than reverting on the caller
-        let (_, twap_valid) = env.oracle.twap(asset, MIN_TWAP_WINDOW);
-        assert!(!twap_valid, "twap must degrade too");
-        let (_, deviation_valid) = env.oracle.spot_deviation(asset);
-        assert!(!deviation_valid, "spot_deviation must degrade too");
-    }
 
     #[test]
     fn test_scaled_zero_rate_is_invalid() {
@@ -1558,51 +1313,18 @@ mod TestOracleV2 {
         assert!(!env.price_oracle.price(asset).is_valid, "elapsed must clamp to zero, not run backwards");
     }
 
-    #[test]
-    fn test_spot_deviation_below_the_window_is_reported() {
-        let env = setup();
-        let (asset, extension) = setup_ekubo(env, MIN_TWAP_WINDOW);
-        // short window 20% *below* the configured window — the other side of the absolute difference
-        extension.set_price_x128(SPOT_TWAP_WINDOW, TWO_POW_128 * 8 / 10240);
-        let (deviation, is_valid) = env.oracle.spot_deviation(asset);
-        assert!(is_valid, "deviation should be computable");
-        assert_approx(deviation, 20 * PERCENT, 1_000_000, "deviation incorrectly computed");
-    }
-
-    #[test]
-    fn test_spot_deviation_needs_both_windows() {
-        let env = setup();
-        let (asset, extension) = setup_ekubo(env, MIN_TWAP_WINDOW);
-        // the configured window resolves but the short one has no price recorded
-        let (deviation, is_valid) = env.oracle.spot_deviation(asset);
-        assert!(!is_valid && deviation == 0, "a missing spot leg must not be reported as a deviation");
-
-        // and with too little history neither leg resolves
-        extension.set_price_x128(SPOT_TWAP_WINDOW, TWO_POW_128 / 1024);
-        extension.set_earliest_observation_time(START_TIME - 1);
-        let (_, is_valid) = env.oracle.spot_deviation(asset);
-        assert!(!is_valid, "insufficient history must not be reported as a deviation");
-    }
-
     /// The monitoring views are route-kind specific and must report "not applicable" rather than
     /// silently answering for the wrong kind of route.
     #[test]
     fn test_monitoring_views_are_route_kind_gated() {
         let env = setup();
         let (chainlink_asset, _) = setup_usd_asset(env, 18, 100_000_000);
-        let (scaled_asset, _) = setup_scaled(env, 1_000_000_000_000);
-        let (ekubo_asset, _) = setup_ekubo(env, MIN_TWAP_WINDOW);
+        let pragma_asset = setup_pragma_asset(env, pragma_config_with(3600, 2));
         let unrouted = deploy_asset_with_decimals(alice(), 18).contract_address;
 
-        for asset in array![chainlink_asset, ekubo_asset, unrouted] {
+        for asset in array![chainlink_asset, pragma_asset, unrouted] {
             let (rate, is_valid) = env.oracle.conversion_rate(asset);
             assert!(!is_valid && rate == 0, "conversion_rate must only answer for a Scaled route");
-        }
-        for asset in array![chainlink_asset, scaled_asset, unrouted] {
-            let (ratio, is_valid) = env.oracle.twap(asset, MIN_TWAP_WINDOW);
-            assert!(!is_valid && ratio == 0, "twap must only answer for an EkuboTwap route");
-            let (deviation, is_valid) = env.oracle.spot_deviation(asset);
-            assert!(!is_valid && deviation == 0, "spot_deviation must only answer for an EkuboTwap route");
         }
     }
 
@@ -1613,17 +1335,17 @@ mod TestOracleV2 {
         assert!(env.oracle.route_timelock() == TIMELOCK, "timelock not exposed");
         assert!(env.oracle.upgrade_name() == 'Vesu Oracle V2', "upgrade name not exposed");
 
-        let (ekubo_asset, extension) = setup_ekubo(env, MIN_TWAP_WINDOW);
-        let config = env.oracle.ekubo_config(ekubo_asset);
-        assert!(config.oracle_extension == extension.contract_address, "extension not stored");
-        assert!(config.window == MIN_TWAP_WINDOW, "window not stored");
+        let (chainlink_asset, feed) = setup_usd_asset(env, 18, 100_000_000);
+        let config = env.oracle.chainlink_config(chainlink_asset);
+        assert!(config.feed == feed.contract_address, "feed not stored");
+        assert!(config.max_staleness == 3600, "staleness bound not stored");
         // decimals are derived, not taken from the caller's input
-        assert!(config.base_decimals == 18 && config.quote_decimals == 18, "decimals not derived");
+        assert!(config.feed_decimals == 8, "decimals not derived");
 
         let pragma_asset = setup_pragma_asset(env, pragma_config_with(3600, 2));
         assert!(env.oracle.pragma_config(pragma_asset).pragma_key == PRAGMA_KEY, "pragma key not stored");
 
-        let scaled = env.oracle.scaled_config(ekubo_asset);
+        let scaled = env.oracle.scaled_config(chainlink_asset);
         assert!(scaled.wrapper == Zero::zero(), "an unrelated kind's config must stay empty");
     }
 
@@ -1870,50 +1592,6 @@ mod TestOracleV2 {
         );
     }
 
-    /// A bad `oracle_extension` must not reach the read path: `safe_call` degrades a panicking or
-    /// malformed source to an invalid price, but an address with no class deployed fails the whole
-    /// transaction, so it has to be kept out of a route at write time. Chainlink and Scaled routes
-    /// read their source during validation as a side effect of caching decimals; the Ekubo extension
-    /// has to be probed explicitly, because its cached decimals come from the tokens instead.
-    ///
-    /// Only the recoverable half is asserted here — a deployed contract without the entrypoint. The
-    /// undeployed case is out of scope for an in-test assertion for the same reason it is out of
-    /// scope for the read path (§3.4): it is not a Cairo panic and cannot be caught.
-    #[test]
-    #[should_panic]
-    fn test_ekubo_extension_is_probed_at_config_time() {
-        let env = setup();
-        let (eth, _) = setup_usd_asset(env, 18, 300_000_000_000);
-        let asset = deploy_asset_with_decimals(alice(), 18).contract_address;
-        // a real contract that does not answer `get_earliest_observation_time`
-        let not_an_extension = deploy_contract("MockMalformedFeed");
-        add_ekubo(env, asset, ekubo_config(not_an_extension, eth, MIN_TWAP_WINDOW));
-    }
-
-    /// The 2^128 ratio is normalised to SCALE and adjusted for both tokens' decimals in one
-    /// full-width mul_div. Truncating to SCALE first would cap the relative precision at
-    /// `1 / (price * 10^quote_decimals / 10^base_decimals)` — a third of a percent here.
-    #[test]
-    fn test_ekubo_precision_survives_the_decimals_adjustment() {
-        let env = setup();
-        let quote = deploy_asset_with_decimals(alice(), 6).contract_address;
-        let quote_feed = deploy_feed(8, 100_000_000);
-        add_chainlink(env, quote, chainlink_config(quote_feed.contract_address, 3600, Zero::zero()));
-
-        let asset = deploy_asset_with_decimals(alice(), 18).contract_address;
-        let extension = IMockEkuboOracleDispatcher { contract_address: deploy_contract("MockEkuboOracle") };
-        extension.set_earliest_observation_time(START_TIME - 2 * MIN_TWAP_WINDOW);
-        // a raw ratio whose SCALE representation is ~123.45, i.e. 0.00012345 quote per base
-        extension.set_price_x128(MIN_TWAP_WINDOW, 42007858196389853314553);
-
-        add_ekubo(env, asset, ekubo_config(extension.contract_address, quote, MIN_TWAP_WINDOW));
-
-        let (ratio, is_valid) = env.oracle.twap(asset, MIN_TWAP_WINDOW);
-        assert!(is_valid, "TWAP should be valid");
-        // truncating to SCALE first would give 123_000_000_000_000, 0.36% low
-        assert!(ratio == 123_449_999_999_999, "precision lost in the decimals adjustment: {}", ratio);
-    }
-
     // ------------------------------------------------------------------------------------------
     // Delisting
     // ------------------------------------------------------------------------------------------
@@ -2001,30 +1679,6 @@ mod TestOracleV2 {
     #[should_panic]
     fn test_constructor_rejects_a_zero_pragma_oracle() {
         deploy_with_args("OracleV2", array![owner().into(), manager().into(), Zero::zero(), TIMELOCK.into()]);
-    }
-
-    #[test]
-    fn test_ekubo_route_change_applies_after_the_timelock() {
-        let env = setup();
-        let (asset, _) = setup_ekubo(env, MIN_TWAP_WINDOW);
-        let quote = env.oracle.ekubo_config(asset).quote_asset;
-
-        let replacement = IMockEkuboOracleDispatcher { contract_address: deploy_contract("MockEkuboOracle") };
-        replacement.set_earliest_observation_time(START_TIME - 4 * MIN_TWAP_WINDOW);
-        replacement.set_price_x128(2 * MIN_TWAP_WINDOW, TWO_POW_128 / 512);
-
-        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
-        env.oracle.propose_ekubo_route(asset, ekubo_config(replacement.contract_address, quote, 2 * MIN_TWAP_WINDOW));
-        assert!(env.price_oracle.price(asset).value == 3000 * SCALE / 1024, "route changed before the timelock");
-
-        start_cheat_block_timestamp_global(START_TIME + TIMELOCK);
-        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
-        env.oracle.apply_route_change(asset);
-
-        let config = env.oracle.ekubo_config(asset);
-        assert!(config.oracle_extension == replacement.contract_address, "extension not repointed");
-        assert!(config.window == 2 * MIN_TWAP_WINDOW, "window not applied");
-        assert!(env.price_oracle.price(asset).value == 3000 * SCALE / 512, "new route not live");
     }
 
     #[test]
@@ -2396,25 +2050,6 @@ mod TestOracleV2 {
                         OracleV2::Event::SetScaledConfig(
                             OracleV2::SetScaledConfig {
                                 asset: scaled_asset, pending: false, config: env.oracle.scaled_config(scaled_asset),
-                            },
-                        ),
-                    ),
-                ],
-            );
-
-        // EkuboTwap
-        let ekubo_asset = deploy_asset_with_decimals(alice(), 18).contract_address;
-        let extension = IMockEkuboOracleDispatcher { contract_address: deploy_contract("MockEkuboOracle") };
-        let mut spy = spy_events();
-        add_ekubo(env, ekubo_asset, ekubo_config(extension.contract_address, underlying, MIN_TWAP_WINDOW));
-        spy
-            .assert_emitted(
-                @array![
-                    (
-                        env.oracle.contract_address,
-                        OracleV2::Event::SetEkuboConfig(
-                            OracleV2::SetEkuboConfig {
-                                asset: ekubo_asset, pending: false, config: env.oracle.ekubo_config(ekubo_asset),
                             },
                         ),
                     ),
