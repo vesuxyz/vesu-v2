@@ -1273,17 +1273,18 @@ mod TestOracleV2Fork {
     // undercollateralized, which is the same message a genuinely unhealthy one produces — see the note
     // in §6.0. The tests below pin both messages so that a change in either is visible.
     //
-    // **Suggested fix, and what it would do to these tests.** §6.0 recommends moving
-    // `assert_security_invariants` ahead of `assert_position_invariants` in `pool.cairo`'s
-    // `update_position`, so that the oracle is the named cause whenever it is the actual cause. If that
-    // lands, the two `not-collateralized` expectations below become `invalid-oracle`, and **those two
-    // failures are the fix working, not a regression** — update them rather than reverting the reorder.
-    // The two tests that already expect `invalid-oracle` are unaffected.
+    // **The fix, and why these tests still expect the old messages.** This repo's `pool.cairo` now
+    // carries both parts of §6.0's fix: `assert_security_invariants` runs first, and
+    // `liquidate_position` checks price validity before `compute_liquidation_amounts`. These fork tests
+    // exercise the *deployed* `Prime` pool, whose class predates that, so they keep pinning what mainnet
+    // does today. The fixed behaviour is pinned against the local `Pool` in the mock suite
+    // (`test_pool_names_the_oracle_when_a_dead_source_blocks_an_update` / `…_a_liquidation`).
     //
-    // The reorder does not touch the liquidation path: `liquidate_position` calls
-    // `compute_liquidation_amounts` before `update_position`, so the `mul_div division by zero` pinned in
-    // `test_fork_prime_a_dead_source_does_not_make_a_healthy_position_liquidatable` survives it. A
-    // complete fix needs a second part — an explicit price-validity check before that arithmetic.
+    // Once `Prime` is upgraded to a class with the fix, the two `not-collateralized` expectations below
+    // and the `mul_div division by zero` in
+    // `test_fork_prime_a_dead_source_does_not_make_a_healthy_position_liquidatable` become
+    // `invalid-oracle`. **Those failures are the fix working, not a regression** — update them rather
+    // than reverting it. The two tests that already expect `invalid-oracle` are unaffected.
     // ------------------------------------------------------------------------------------------
 
     /// wstETH (composed over ETH) as collateral, USDT as debt. Each leg is on a mock feed so any one of
@@ -1424,8 +1425,9 @@ mod TestOracleV2Fork {
     /// reads as infinitely levered and is rejected as `not-collateralized`, never reaching the oracle
     /// assertion. The pair is frozen either way; the diagnostic is the problem.
     ///
-    /// If §6.0's suggested reorder of `update_position` lands, this expectation becomes `invalid-oracle`.
-    /// A failure here after that change is the fix working — update the expectation, do not revert it.
+    /// Once `Prime` runs a pool class with §6.0's reorder (this repo's `pool.cairo` has it), this
+    /// expectation becomes `invalid-oracle`. A failure here then is the fix working — update the
+    /// expectation, do not revert it.
     #[test]
     #[fork("OracleMainnet")]
     #[should_panic(expected: "not-collateralized")]
@@ -1454,8 +1456,9 @@ mod TestOracleV2Fork {
     /// A `Scaled` route's quote leg answers zero — dead rather than stale, so this lands on
     /// `not-collateralized` like the ratio-leg case above.
     ///
-    /// If §6.0's suggested reorder of `update_position` lands, this expectation becomes `invalid-oracle`.
-    /// A failure here after that change is the fix working — update the expectation, do not revert it.
+    /// Once `Prime` runs a pool class with §6.0's reorder (this repo's `pool.cairo` has it), this
+    /// expectation becomes `invalid-oracle`. A failure here then is the fix working — update the
+    /// expectation, do not revert it.
     #[test]
     #[fork("OracleMainnet")]
     #[should_panic(expected: "not-collateralized")]
@@ -1492,11 +1495,11 @@ mod TestOracleV2Fork {
     /// can take the collateral. Note the guard is incidental — it is a division by zero, not a check —
     /// which is worth keeping in mind if that arithmetic is ever reordered or made saturating.
     ///
-    /// §6.0's suggested reorder of `update_position` does **not** change this expectation: the division
-    /// happens in `compute_liquidation_amounts`, which `liquidate_position` calls before `update_position`
-    /// is reached at all. Naming this failure properly needs a separate price-validity check ahead of
-    /// that arithmetic; until then the protection here is accidental, and this test is what notices if it
-    /// stops holding.
+    /// The reorder of `update_position` alone does not change this: the division happens in
+    /// `compute_liquidation_amounts`, which `liquidate_position` calls before `update_position` is
+    /// reached at all. This repo's `pool.cairo` adds the explicit price-validity check ahead of that
+    /// arithmetic, so once `Prime` runs that class this expectation becomes `invalid-oracle`. Until then
+    /// the protection on mainnet is accidental, and this test is what notices if it stops holding.
     #[test]
     #[fork("OracleMainnet")]
     // the specific panic matters: a bare `should_panic` here would also be satisfied by one of the

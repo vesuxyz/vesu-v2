@@ -9,7 +9,9 @@ mod TestOracleV2 {
     };
     use starknet::{ContractAddress, contract_address_const, get_block_timestamp};
     use vesu::common::is_collateralized;
-    use vesu::data_model::{Amount, AmountDenomination, AssetParams, ModifyPositionParams, PairConfig};
+    use vesu::data_model::{
+        Amount, AmountDenomination, AssetParams, LiquidatePositionParams, ModifyPositionParams, PairConfig,
+    };
     use vesu::interest_rate_model::InterestRateConfig;
     use vesu::math::pow_10;
     use vesu::oracle::{
@@ -2746,6 +2748,94 @@ mod TestOracleV2 {
         wrapper_mock.set_assets_per_share(1_100_000_000_000_000_000);
         let (solvent, _, _) = pool.check_collateralization(wrapper, underlying, alice());
         assert!(!solvent, "a rate of 1.10 must not, so the conversion rate is what determines solvency");
+    }
+
+    /// The curator supplies the underlying and alice borrows 0.9 of it against 1 wrapper unit — the
+    /// healthy position of the two tests above.
+    fn open_wrapper_position(pool: IPoolDispatcher, wrapper: ContractAddress, underlying: ContractAddress) {
+        let curator = contract_address_const::<'curator'>();
+        cheat_caller_address(pool.contract_address, curator, CheatSpan::TargetCalls(1));
+        pool
+            .modify_position(
+                ModifyPositionParams {
+                    collateral_asset: underlying,
+                    debt_asset: wrapper,
+                    user: curator,
+                    collateral: Amount { denomination: AmountDenomination::Assets, value: (5 * SCALE).into() },
+                    debt: Default::default(),
+                },
+            );
+        cheat_caller_address(pool.contract_address, alice(), CheatSpan::TargetCalls(1));
+        pool
+            .modify_position(
+                ModifyPositionParams {
+                    collateral_asset: wrapper,
+                    debt_asset: underlying,
+                    user: alice(),
+                    collateral: Amount { denomination: AmountDenomination::Assets, value: SCALE.into() },
+                    debt: Amount { denomination: AmountDenomination::Assets, value: (9 * SCALE / 10).into() },
+                },
+            );
+        let (solvent, _, _) = pool.check_collateralization(wrapper, underlying, alice());
+        assert!(solvent, "the position must start out solvent");
+    }
+
+    /// §6.0, part 1 of the fix, through the real pool: a *dead* collateral source (the wrapper's rate
+    /// answering zero) surfaces a zero collateral value. Without `assert_security_invariants` first,
+    /// this top-up of a healthy position was rejected as `dusty-collateral-balance` (the zero value reads
+    /// as below the floor), and a borrow as `not-collateralized`; now the pool names the oracle. Even
+    /// adding collateral is refused while the price is unknown.
+    #[test]
+    #[should_panic(expected: "invalid-oracle")]
+    fn test_pool_names_the_oracle_when_a_dead_source_blocks_an_update() {
+        let env = setup();
+        let (pool, wrapper, underlying, _, wrapper_mock) = setup_wrapper_pool(env, 80 * PERCENT);
+        open_wrapper_position(pool, wrapper, underlying);
+
+        wrapper_mock.set_assets_per_share(0);
+        let price = pool.price(wrapper);
+        assert!(!price.is_valid && price.value == 0, "fixture: the collateral source must be dead");
+        let (_, collateral_value, debt_value) = pool.check_collateralization(wrapper, underlying, alice());
+        assert!(collateral_value == 0 && debt_value != 0, "fixture: this is the state that reads as underwater");
+
+        cheat_caller_address(pool.contract_address, alice(), CheatSpan::TargetCalls(1));
+        pool
+            .modify_position(
+                ModifyPositionParams {
+                    collateral_asset: wrapper,
+                    debt_asset: underlying,
+                    user: alice(),
+                    collateral: Amount { denomination: AmountDenomination::Assets, value: (SCALE / 10).into() },
+                    debt: Default::default(),
+                },
+            );
+    }
+
+    /// §6.0, part 2 of the fix: the same dead source blocks liquidation by name. Without the explicit
+    /// check in `liquidate_position`, this reverted on `mul_div division by zero` inside
+    /// `compute_liquidation_amounts` — safe, but by accident rather than by a stated rule.
+    #[test]
+    #[should_panic(expected: "invalid-oracle")]
+    fn test_pool_names_the_oracle_when_a_dead_source_blocks_a_liquidation() {
+        let env = setup();
+        let (pool, wrapper, underlying, _, wrapper_mock) = setup_wrapper_pool(env, 80 * PERCENT);
+        open_wrapper_position(pool, wrapper, underlying);
+
+        wrapper_mock.set_assets_per_share(0);
+        assert!(!pool.price(wrapper).is_valid, "fixture: the collateral source must be dead");
+
+        let curator = contract_address_const::<'curator'>();
+        cheat_caller_address(pool.contract_address, curator, CheatSpan::TargetCalls(1));
+        pool
+            .liquidate_position(
+                LiquidatePositionParams {
+                    collateral_asset: wrapper,
+                    debt_asset: underlying,
+                    user: alice(),
+                    min_collateral_to_receive: 0,
+                    debt_to_repay: 1000,
+                },
+            );
     }
 
     #[test]

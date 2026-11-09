@@ -559,13 +559,16 @@ mod Pool {
             nominal_debt_delta: i257,
             is_liquidation: bool,
         ) {
+            // first, so that an invalid price is reported as `invalid-oracle`: a dead source surfaces a
+            // zero price, which the checks below would otherwise misreport as a position problem
+            // (`not-collateralized`, `dusty-collateral-balance`)
+            self.assert_security_invariants(context);
             if !is_liquidation {
                 self.assert_position_invariants(context, collateral_delta, debt_delta);
             }
             self.assert_delta_invariants(collateral_delta, collateral_shares_delta, debt_delta, nominal_debt_delta);
             self.assert_floor_invariant(context);
             self.assert_debt_cap_invariant(context, debt_delta);
-            self.assert_security_invariants(context);
         }
 
         /// Settles all intermediate outstanding collateral and debt deltas for a position / user
@@ -942,6 +945,12 @@ mod Pool {
             } = params;
 
             let mut context = self.context(collateral_asset, debt_asset, user);
+
+            // an invalid price blocks liquidation explicitly, before `compute_liquidation_amounts` divides
+            // by it; `update_position` would reject it too, but only after that arithmetic has run
+            assert!(
+                context.collateral_asset_price.is_valid && context.debt_asset_price.is_valid, "invalid-oracle",
+            );
 
             let (collateral, debt, bad_debt) = self
                 .compute_liquidation_amounts(context, min_collateral_to_receive, debt_to_repay);
