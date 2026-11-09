@@ -19,15 +19,23 @@ pub const MAX_JUMP_HOLD: u64 = 86400;
 /// A feed faster than `jump_hold / 48` is compared over its last 48 rounds rather than the full hold.
 pub const MAX_JUMP_LOOKBACK: u32 = 48;
 
-/// [SCALE] largest `anchor_headroom` a Scaled route may set (10%). The headroom is meant to absorb one
-/// discrete yield credit of a wrapper, which is a few basis points; anything near this bound would
-/// let the cone accept a genuine discontinuity and could only be a configuration mistake.
-pub const MAX_ANCHOR_HEADROOM: u128 = 100_000_000_000_000_000;
+/// [SCALE] largest `anchor_headroom` a Scaled route may set (1%). The headroom is meant to absorb one
+/// discrete yield credit of a wrapper, which is a few basis points (Endur's largest measured credit is
+/// 0.42 bps). A Scaled asset is typically paired with its own underlying at a high LTV, so a headroom
+/// of several percent would admit an overvaluation comparable to the pair's liquidation margin; the
+/// bound catches that configuration mistake.
+pub const MAX_ANCHOR_HEADROOM: u128 = 10_000_000_000_000_000;
 
 /// How long after its ETA a proposed route change can still be applied. Past it the proposal expires
 /// and has to be proposed again: the timelock is a notice period, and a proposal left pending for
 /// months would otherwise be applicable at any moment without a fresh one.
 pub const ROUTE_CHANGE_GRACE: u64 = 7 * 86400;
+
+/// Bounds on the route timelock, which is fixed at deployment. Below a day the notice period is too
+/// short for a pool's users and curator to react to a proposal. Above 30 days it gives no further
+/// protection, and an absurd value would overflow `propose` and `apply` and leave every route frozen.
+pub const MIN_ROUTE_TIMELOCK: u64 = 86400;
+pub const MAX_ROUTE_TIMELOCK: u64 = 30 * 86400;
 
 #[derive(PartialEq, Copy, Drop, Serde, Default, starknet::Store)]
 pub enum PriceRouteKind {
@@ -209,8 +217,8 @@ pub mod OracleV2 {
     use vesu::oracle::{IOracle, OracleConfig, assert_oracle_config};
     use vesu::oracle_v2::{
         ChainlinkConfig, GuardConfig, IOracleV2, IOracleV2Dispatcher, IOracleV2DispatcherTrait, IPriceGuard,
-        MAX_ANCHOR_HEADROOM, MAX_DECIMALS, MAX_JUMP_HOLD, MAX_JUMP_LOOKBACK, PriceCheck, PriceRouteKind,
-        ROUTE_CHANGE_GRACE, ScaledConfig,
+        MAX_ANCHOR_HEADROOM, MAX_DECIMALS, MAX_JUMP_HOLD, MAX_JUMP_LOOKBACK, MAX_ROUTE_TIMELOCK, MIN_ROUTE_TIMELOCK,
+        PriceCheck, PriceRouteKind, ROUTE_CHANGE_GRACE, ScaledConfig,
     };
     use vesu::pool::{IEICDispatcherTrait, IEICLibraryDispatcher};
     use vesu::units::SCALE;
@@ -390,6 +398,7 @@ pub mod OracleV2 {
 
         assert!(pragma_oracle.is_non_zero(), "invalid-zero-pragma-oracle");
         self.pragma_oracle.write(pragma_oracle);
+        assert!(route_timelock >= MIN_ROUTE_TIMELOCK && route_timelock <= MAX_ROUTE_TIMELOCK, "invalid-route-timelock");
         self.route_timelock.write(route_timelock);
     }
 

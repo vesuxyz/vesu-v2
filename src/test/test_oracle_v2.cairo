@@ -17,8 +17,8 @@ mod TestOracleV2 {
         IOracleDispatcher, IOracleDispatcherTrait, IPragmaOracleDispatcher, IPragmaOracleDispatcherTrait, OracleConfig,
     };
     use vesu::oracle_v2::{
-        ChainlinkConfig, IOracleV2Dispatcher, IOracleV2DispatcherTrait, OracleV2, PriceRouteKind, ROUTE_CHANGE_GRACE,
-        ScaledConfig,
+        ChainlinkConfig, IOracleV2Dispatcher, IOracleV2DispatcherTrait, MAX_ANCHOR_HEADROOM, MAX_ROUTE_TIMELOCK,
+        MIN_ROUTE_TIMELOCK, OracleV2, PriceRouteKind, ROUTE_CHANGE_GRACE, ScaledConfig,
     };
     use vesu::pool::{IPoolDispatcher, IPoolDispatcherTrait};
     // the summary-stats contract is still a constructor argument of the *legacy* oracle, which the
@@ -758,7 +758,7 @@ mod TestOracleV2 {
     #[test]
     fn test_anchor_headroom_is_still_capped_by_max_rate() {
         let env = setup();
-        let (asset, wrapper) = setup_scaled_with_headroom(env, 1_000_000_000_000, 100_000_000_000_000_000);
+        let (asset, wrapper) = setup_scaled_with_headroom(env, 1_000_000_000_000, MAX_ANCHOR_HEADROOM);
         start_cheat_block_timestamp_global(START_TIME + 10_000_000);
         wrapper.set_assets_per_share(2 * SCALE);
         assert!(env.price_oracle.price(asset).is_valid, "rate at max_rate must be valid");
@@ -770,7 +770,7 @@ mod TestOracleV2 {
     #[should_panic(expected: "invalid-anchor-headroom")]
     fn test_scaled_route_rejects_an_anchor_headroom_above_the_bound() {
         let env = setup();
-        setup_scaled_with_headroom(env, 1_000_000_000_000, 100_000_000_000_000_001);
+        setup_scaled_with_headroom(env, 1_000_000_000_000, MAX_ANCHOR_HEADROOM + 1);
     }
 
     /// The anchor refresh is manager only. It is not permissionless because each refresh restates
@@ -1989,6 +1989,35 @@ mod TestOracleV2 {
     #[should_panic]
     fn test_constructor_rejects_a_zero_pragma_oracle() {
         deploy_with_args("OracleV2", array![owner().into(), manager().into(), Zero::zero(), TIMELOCK.into()]);
+    }
+
+    fn deploy_with_timelock(route_timelock: u64) -> IOracleV2Dispatcher {
+        let pragma = deploy_contract("MockPragmaOracle");
+        IOracleV2Dispatcher {
+            contract_address: deploy_with_args(
+                "OracleV2", array![owner().into(), manager().into(), pragma.into(), route_timelock.into()],
+            ),
+        }
+    }
+
+    #[test]
+    fn test_constructor_accepts_the_route_timelock_bounds() {
+        assert!(deploy_with_timelock(MIN_ROUTE_TIMELOCK).route_timelock() == MIN_ROUTE_TIMELOCK, "min not set");
+        assert!(deploy_with_timelock(MAX_ROUTE_TIMELOCK).route_timelock() == MAX_ROUTE_TIMELOCK, "max not set");
+    }
+
+    /// A route change needs a notice period users can act on.
+    #[test]
+    #[should_panic]
+    fn test_constructor_rejects_a_route_timelock_below_a_day() {
+        deploy_with_timelock(MIN_ROUTE_TIMELOCK - 1);
+    }
+
+    /// An absurd timelock would overflow `propose` and `apply` and freeze every route for good.
+    #[test]
+    #[should_panic]
+    fn test_constructor_rejects_a_route_timelock_above_30_days() {
+        deploy_with_timelock(MAX_ROUTE_TIMELOCK + 1);
     }
 
     #[test]
