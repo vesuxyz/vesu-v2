@@ -13,5 +13,9 @@ pub struct Round {
 #[starknet::interface]
 pub trait IChainlinkAggregator<TContractState> {
     fn latest_round_data(self: @TContractState) -> Round;
+    /// A past round. On the Starknet proxies round ids are sequential within a phase (the phase sits
+    /// in the bits from 128 up), so the round before `id` is `id - 1`; the first round of a phase has
+    /// no readable predecessor through the proxy.
+    fn round_data(self: @TContractState, round_id: felt252) -> Round;
     fn decimals(self: @TContractState) -> u8;
 }

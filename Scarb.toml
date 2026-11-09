@@ -36,6 +36,14 @@ name = "OracleMainnet"
 url = "MAINNET_RPC_URL"
 block_id.number = "14500000"
 
+# Pinned inside the September 4 2026 incident window: Pragma's oracle broke at block 14,333,752 and
+# the liquidations ran from 14,333,764 to 14,333,820. At 14,333,812 the Pragma medians of BTC, WBTC,
+# ETH, STRK and USDC all read about half (Oracle_Redesign.md §6.7). Needs an archive node.
+[[tool.snforge.fork]]
+name = "Sep4Incident"
+url = "MAINNET_RPC_URL"
+block_id.number = "14333812"
+
 [tool.voyager]
 oracle = { path = "src/oracle.cairo" }
 oracle-v2 = { path = "src/oracle_v2.cairo" }

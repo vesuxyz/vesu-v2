@@ -8,6 +8,17 @@ use vesu::oracle::OracleConfig;
 /// at configuration time; the decimals a Pragma response carries are bounded at read time.
 pub const MAX_DECIMALS: u8 = 30;
 
+/// Longest hold a guard config may set. A day is far past any human response time, so a longer hold
+/// could only ever be a configuration mistake.
+pub const MAX_JUMP_HOLD: u64 = 86400;
+
+/// Most past rounds the jump check reads per feed, which bounds the gas of a guarded action. The walk
+/// stops at the first round at or before the start of the hold, so a feed reads only as many rounds
+/// as it published within the hold: a heartbeat-paced feed reads one or two. 48 covers a 600 s hold
+/// down to a 12.5 s cadence — the STRK/USD feed published every ~17 s during the September 4 window.
+/// A feed faster than `jump_hold / 48` is compared over its last 48 rounds rather than the full hold.
+pub const MAX_JUMP_LOOKBACK: u32 = 48;
+
 #[derive(PartialEq, Copy, Drop, Serde, Default, starknet::Store)]
 pub enum PriceRouteKind {
     /// unconfigured
@@ -58,6 +69,44 @@ pub struct ScaledConfig {
     pub max_rate: u128,
 }
 
+/// Per-asset thresholds of the price guard (Oracle_Redesign.md §6.7). The guard never touches
+/// `price()`: it only tells a pool that has opted in to hold liquidations and risk-raising actions
+/// while a price looks wrong. A zero threshold switches that check off.
+#[derive(PartialEq, Copy, Drop, Serde, Default, starknet::Store)]
+pub struct GuardConfig {
+    /// [SCALE] largest tolerated deviation of the Pragma reference from the routed price
+    pub max_deviation: u128,
+    /// [SCALE] largest tolerated move of this asset's Chainlink feed within `jump_hold`. It governs the
+    /// asset's own feed and, where the asset is the quote or base leg of a composite route, that leg
+    /// too; a `Scaled` asset's own value is unused, as its price moves with its base leg.
+    pub max_jump: u128,
+    /// [seconds] how long a move larger than `max_jump` holds; zero exactly when `max_jump` is
+    pub jump_hold: u64,
+}
+
+/// What the guard concluded about one asset, and the measurements behind it, so that a monitor can
+/// read the same numbers the pool acts on.
+#[derive(PartialEq, Copy, Drop, Serde)]
+pub struct PriceCheck {
+    /// false: hold liquidations and risk-raising actions on pairs listing this asset
+    pub confirmed: bool,
+    /// [SCALE] deviation of the reference from the routed price; 0 when not measured
+    pub deviation: u256,
+    /// whether a deviation was measured: the check is on and both prices are valid
+    pub has_reference: bool,
+    /// [SCALE] largest move found across the checked Chainlink legs within their holds
+    pub jump: u256,
+    /// whether at least one Chainlink leg was checked and every checked leg had a readable history
+    pub has_history: bool,
+}
+
+/// The read a pool makes before a liquidation or a risk-raising action once its curator has enabled
+/// the guard. Kept apart from `IOracleV2` so that a pool depends on this one entrypoint only.
+#[starknet::interface]
+pub trait IPriceGuard<TContractState> {
+    fn price_check(self: @TContractState, asset: ContractAddress) -> PriceCheck;
+}
+
 #[starknet::interface]
 pub trait IOracleV2<TContractState> {
     fn route_kind(self: @TContractState, asset: ContractAddress) -> PriceRouteKind;
@@ -74,12 +123,14 @@ pub trait IOracleV2<TContractState> {
     fn price_terminal(self: @TContractState, asset: ContractAddress) -> AssetPrice;
     /// [SCALE] conversion rate of a `Scaled` route and whether it is within its bounds
     fn conversion_rate(self: @TContractState, asset: ContractAddress) -> (u256, bool);
-    /// Pragma config read only by `reference_price` and `reference_deviation`, never by `price()`
+    /// Pragma config read by `reference_price`, `reference_deviation` and the guard's deviation
+    /// check, never by `price()`
     fn reference_pragma_config(self: @TContractState, asset: ContractAddress) -> OracleConfig;
-    /// independent Pragma price of `asset`; monitoring only, never used to price a position
+    /// independent Pragma price of `asset`; never used to price a position
     fn reference_price(self: @TContractState, asset: ContractAddress) -> AssetPrice;
-    /// [SCALE] deviation of the reference price from the routed price; monitoring only
+    /// [SCALE] deviation of the reference price from the routed price; never changes `price()`
     fn reference_deviation(self: @TContractState, asset: ContractAddress) -> (u256, bool);
+    fn guard_config(self: @TContractState, asset: ContractAddress) -> GuardConfig;
 
     fn add_chainlink_asset(ref self: TContractState, asset: ContractAddress, config: ChainlinkConfig);
     fn add_scaled_asset(ref self: TContractState, asset: ContractAddress, config: ScaledConfig);
@@ -99,8 +150,11 @@ pub trait IOracleV2<TContractState> {
     fn reanchor(ref self: TContractState, asset: ContractAddress);
 
     /// manager only and immediate, as it never reaches `price()`: sets the reference config of
-    /// `asset`, or clears it when `pragma_key` is zero
+    /// `asset`, or clears it when `pragma_key` is zero (which also switches the guard's deviation
+    /// check off for `asset`)
     fn set_reference_pragma_config(ref self: TContractState, asset: ContractAddress, config: OracleConfig);
+    /// manager only and immediate, as it never reaches `price()`: sets the guard thresholds of `asset`
+    fn set_guard_config(ref self: TContractState, asset: ContractAddress, config: GuardConfig);
 
     fn manager(self: @TContractState) -> ContractAddress;
     fn pending_manager(self: @TContractState) -> ContractAddress;
@@ -132,8 +186,8 @@ pub mod OracleV2 {
     use vesu::math::pow_10;
     use vesu::oracle::{IOracle, OracleConfig, assert_oracle_config};
     use vesu::oracle_v2::{
-        ChainlinkConfig, IOracleV2, IOracleV2Dispatcher, IOracleV2DispatcherTrait, MAX_DECIMALS, PriceRouteKind,
-        ScaledConfig,
+        ChainlinkConfig, GuardConfig, IOracleV2, IOracleV2Dispatcher, IOracleV2DispatcherTrait, IPriceGuard,
+        MAX_DECIMALS, MAX_JUMP_HOLD, MAX_JUMP_LOOKBACK, PriceCheck, PriceRouteKind, ScaledConfig,
     };
     use vesu::pool::{IEICDispatcherTrait, IEICLibraryDispatcher};
     use vesu::units::SCALE;
@@ -151,10 +205,12 @@ pub mod OracleV2 {
         chainlink_configs: Map<ContractAddress, ChainlinkConfig>,
         scaled_configs: Map<ContractAddress, ScaledConfig>,
         pragma_configs: Map<ContractAddress, OracleConfig>,
-        // asset -> Pragma config read only by the monitoring views `reference_price` and
-        // `reference_deviation`, so an independent source can be watched against the routed one
-        // without ever pricing a position
+        // asset -> Pragma config read by `reference_price`, `reference_deviation` and the guard's
+        // deviation check, so an independent source is watched against the routed one without ever
+        // pricing a position
         reference_pragma_configs: Map<ContractAddress, OracleConfig>,
+        // asset -> price guard thresholds (§6.7); read only by `price_check`, never by `price()`
+        guard_configs: Map<ContractAddress, GuardConfig>,
         // pending (timelocked) route changes; asset -> (kind, eta). `pending_active` is the gate,
         // not `pending_kinds`, because `None` is itself a proposable kind (a delisting).
         pending_active: Map<ContractAddress, bool>,
@@ -217,6 +273,13 @@ pub mod OracleV2 {
     }
 
     #[derive(Drop, starknet::Event)]
+    pub struct SetGuardConfig {
+        #[key]
+        pub asset: ContractAddress,
+        pub config: GuardConfig,
+    }
+
+    #[derive(Drop, starknet::Event)]
     pub struct ProposeRouteChange {
         #[key]
         pub asset: ContractAddress,
@@ -271,6 +334,7 @@ pub mod OracleV2 {
         SetScaledConfig: SetScaledConfig,
         SetPragmaConfig: SetPragmaConfig,
         SetReferencePragmaConfig: SetReferencePragmaConfig,
+        SetGuardConfig: SetGuardConfig,
         ProposeRouteChange: ProposeRouteChange,
         CancelRouteChange: CancelRouteChange,
         SetAnchor: SetAnchor,
@@ -513,6 +577,107 @@ pub mod OracleV2 {
             }
         }
 
+        /// Deviation of the reference from the price the pools read, relative to the latter.
+        /// `(0, false)` unless both prices are valid, so a dead or stale reference measures nothing.
+        fn deviation_of(self: @ContractState, asset: ContractAddress) -> (u256, bool) {
+            let routed = self.resolve(asset, false);
+            let reference = self.price_pragma(self.reference_pragma_configs.read(asset));
+            if !routed.is_valid || !reference.is_valid || routed.value == 0 {
+                return (0, false);
+            }
+            let delta = if reference.value > routed.value {
+                reference.value - routed.value
+            } else {
+                routed.value - reference.value
+            };
+            (u256_mul_div(delta, SCALE, routed.value, Rounding::Floor), true)
+        }
+
+        /// Reads a Chainlink round through `safe_call`; `None` for a failed, malformed or empty one.
+        fn read_round(self: @ContractState, feed: ContractAddress, round_id: Option<felt252>) -> Option<Round> {
+            let response = match round_id {
+                Option::Some(id) => safe_call(feed, selector!("round_data"), array![id].span()),
+                Option::None => safe_call(feed, selector!("latest_round_data"), array![].span()),
+            };
+            let mut span = response?;
+            let round = Serde::<Round>::deserialize(ref span)?;
+            if round.answer == 0 || round.updated_at == 0 {
+                return Option::None;
+            }
+            Option::Some(round)
+        }
+
+        /// Largest relative move between the latest answer of `feed` and every round of the last
+        /// `jump_hold` seconds, the first round at or before the start of that window included — so a
+        /// move holds for `jump_hold` from when it happened, however often the feed updates after it.
+        /// Comparing with the previous round only would release the hold at the very next update of a
+        /// price that is still wrong. At most `MAX_JUMP_LOOKBACK` past rounds are read.
+        /// # Returns
+        /// * `jump` - [SCALE] the largest move, relative to the earlier answer
+        /// * `has_history` - false if the latest round, or the round before it while inside the window,
+        ///   could not be read; the check then has nothing to compare and passes
+        fn feed_jump(self: @ContractState, feed: ContractAddress, jump_hold: u64) -> (u256, bool) {
+            let latest = match self.read_round(feed, Option::None) {
+                Option::Some(round) => round,
+                Option::None => { return (0, false); },
+            };
+            let block_timestamp = get_block_timestamp();
+            let window_start = if block_timestamp > jump_hold {
+                block_timestamp - jump_hold
+            } else {
+                0
+            };
+            // the latest answer has stood for the whole hold: nothing within it can have moved
+            if latest.updated_at <= window_start {
+                return (0, true);
+            }
+
+            let latest_answer: u256 = latest.answer.into();
+            let mut jump: u256 = 0;
+            let mut has_history = false;
+            let mut round_id = latest.round_id;
+            let mut lookback: u32 = 0;
+            while lookback != MAX_JUMP_LOOKBACK {
+                round_id = round_id - 1;
+                let round = match self.read_round(feed, Option::Some(round_id)) {
+                    Option::Some(round) => round,
+                    Option::None => { break; },
+                };
+                has_history = true;
+                let earlier: u256 = round.answer.into();
+                let delta = if latest_answer > earlier {
+                    latest_answer - earlier
+                } else {
+                    earlier - latest_answer
+                };
+                let move = u256_mul_div(delta, SCALE, earlier, Rounding::Floor);
+                if move > jump {
+                    jump = move;
+                }
+                if round.updated_at <= window_start {
+                    break;
+                }
+                lookback += 1;
+            }
+            (jump, has_history)
+        }
+
+        /// The jump check for one leg: the Chainlink feed of `leg`'s own route under `leg`'s guard
+        /// config. Only USD quoted (terminal) and composite Chainlink routes have a feed to check.
+        /// # Returns
+        /// * `passes` - false if the leg moved more than its `max_jump` within its `jump_hold`
+        /// * `jump` - [SCALE] the largest move found
+        /// * `has_history` - whether the leg's history was readable
+        /// * `checked` - false if the leg has no Chainlink route or its jump check is off
+        fn leg_jump(self: @ContractState, leg: ContractAddress) -> (bool, u256, bool, bool) {
+            let config = self.guard_configs.read(leg);
+            if config.max_jump == 0 || self.routes.read(leg) != PriceRouteKind::Chainlink {
+                return (true, 0, false, false);
+            }
+            let (jump, has_history) = self.feed_jump(self.chainlink_configs.read(leg).feed, config.jump_hold);
+            (jump <= config.max_jump.into(), jump, has_history, true)
+        }
+
         fn assert_manager(self: @ContractState) {
             assert!(get_caller_address() == self.manager.read(), "caller-not-manager");
         }
@@ -664,6 +829,72 @@ pub mod OracleV2 {
     }
 
     #[abi(embed_v0)]
+    impl PriceGuardImpl of IPriceGuard<ContractState> {
+        /// Whether a pool that enabled the guard may liquidate against, or let a position take on
+        /// risk at, the current price of `asset` (§6.7). Two checks, each switched on per asset by a
+        /// non-zero threshold in its `GuardConfig`:
+        /// * deviation: the Pragma reference is valid and further than `max_deviation` from the
+        ///   routed price. A dead, stale or unset reference measures nothing and passes, so a broken
+        ///   reference can never block liquidations by itself going dark.
+        /// * jump: a Chainlink leg of the route moved more than its `max_jump` within its
+        ///   `jump_hold` — the asset's own feed and, for a composite route, the quote or base leg
+        ///   under that leg's own config. An unreadable history passes.
+        ///
+        /// Never reverts: every source read is isolated as in `price()`. Unlike `price()` it is not
+        /// a validity statement — the pool asserts validity separately — and it does not change what
+        /// `price()` returns.
+        fn price_check(self: @ContractState, asset: ContractAddress) -> PriceCheck {
+            let config = self.guard_configs.read(asset);
+
+            let (deviation, has_reference) = if config.max_deviation == 0 {
+                (0, false)
+            } else {
+                self.deviation_of(asset)
+            };
+            let deviation_passes = !has_reference || deviation <= config.max_deviation.into();
+
+            // the legs whose feed can move the routed price: one level, mirroring `resolve`
+            let mut legs: Array<ContractAddress> = array![];
+            match self.routes.read(asset) {
+                PriceRouteKind::Chainlink => {
+                    legs.append(asset);
+                    let quote_asset = self.chainlink_configs.read(asset).quote_asset;
+                    if quote_asset.is_non_zero() {
+                        legs.append(quote_asset);
+                    }
+                },
+                PriceRouteKind::Scaled => legs.append(self.scaled_configs.read(asset).base_asset),
+                _ => {},
+            }
+
+            let mut jump_passes = true;
+            let mut jump: u256 = 0;
+            let mut any_checked = false;
+            let mut all_have_history = true;
+            for leg in legs {
+                let (passes, leg_jump, leg_has_history, checked) = self.leg_jump(leg);
+                if !checked {
+                    continue;
+                }
+                any_checked = true;
+                jump_passes = jump_passes && passes;
+                all_have_history = all_have_history && leg_has_history;
+                if leg_jump > jump {
+                    jump = leg_jump;
+                }
+            }
+
+            PriceCheck {
+                confirmed: deviation_passes && jump_passes,
+                deviation,
+                has_reference,
+                jump,
+                has_history: any_checked && all_have_history,
+            }
+        }
+    }
+
+    #[abi(embed_v0)]
     impl OracleV2Impl of IOracleV2<ContractState> {
         fn route_kind(self: @ContractState, asset: ContractAddress) -> PriceRouteKind {
             self.routes.read(asset)
@@ -713,23 +944,19 @@ pub mod OracleV2 {
         }
 
         /// Deviation of the reference from the price the pools actually read, relative to the
-        /// latter. A view for the monitoring stack (§6.6, §9), deliberately never an invalidation
-        /// rule: an invalid price blocks liquidations too (§6.0), so a rule that fires whenever two
-        /// sources drift apart would freeze markets on ordinary feed lag and hand anyone able to
-        /// move one source a way to freeze them on demand. A sustained deviation resolves to a
-        /// pool pause by the `pausing_agent` instead.
+        /// latter. Deliberately never an invalidation rule: an invalid price blocks every action on
+        /// the pair, repayments included (§6.0), so a rule that fires whenever two sources drift
+        /// apart would freeze markets on ordinary feed lag and hand anyone able to move one source a
+        /// way to freeze them on demand. The guard (§6.7) uses the same measurement more narrowly:
+        /// past a per-asset bound it holds liquidations and risk-raising actions in pools that opted
+        /// in, and nothing else; a sustained deviation still resolves to a pool pause by the
+        /// `pausing_agent`.
         fn reference_deviation(self: @ContractState, asset: ContractAddress) -> (u256, bool) {
-            let routed = self.resolve(asset, false);
-            let reference = self.price_pragma(self.reference_pragma_configs.read(asset));
-            if !routed.is_valid || !reference.is_valid || routed.value == 0 {
-                return (0, false);
-            }
-            let delta = if reference.value > routed.value {
-                reference.value - routed.value
-            } else {
-                routed.value - reference.value
-            };
-            (u256_mul_div(delta, SCALE, routed.value, Rounding::Floor), true)
+            self.deviation_of(asset)
+        }
+
+        fn guard_config(self: @ContractState, asset: ContractAddress) -> GuardConfig {
+            self.guard_configs.read(asset)
         }
 
         /// Lists a new asset. Only valid while the asset has no route, so listing can never
@@ -865,9 +1092,13 @@ pub mod OracleV2 {
         }
 
         /// Immediate rather than timelocked: the reference never reaches `price()`, so changing it
-        /// cannot reprice collateral. The worst a wrong reference does is raise a false deviation
-        /// alert, which is a prompt for human review, not a market freeze. A zero `pragma_key`
-        /// clears it; anything else must pass the same checks as a Pragma route.
+        /// cannot reprice collateral. It does feed the guard's deviation check (§6.7), so the worst a
+        /// wrong reference does is a false alert plus, in pools that enabled the guard, a hold on
+        /// liquidations and risk-raising actions — never a repricing, and never a block on deposits
+        /// or repayments. That hold is undone at once, by fixing or clearing the reference here or
+        /// by the curator switching the pool's guard off, which is why this stays immediate: it is
+        /// the lever for a reference that has itself gone wrong. A zero `pragma_key` clears it (and
+        /// with it the deviation check); anything else must pass the same checks as a Pragma route.
         fn set_reference_pragma_config(ref self: ContractState, asset: ContractAddress, config: OracleConfig) {
             self.assert_manager();
             assert!(asset.is_non_zero(), "invalid-zero-asset");
@@ -878,6 +1109,26 @@ pub mod OracleV2 {
             };
             self.reference_pragma_configs.write(asset, config);
             self.emit(SetReferencePragmaConfig { asset, config });
+        }
+
+        /// Sets the guard thresholds of `asset` (§6.7). Immediate rather than timelocked, for the
+        /// same reason as the reference: thresholds never reach `price()`, so no setting can reprice
+        /// collateral. Too tight a threshold holds liquidations and risk-raising actions (which the
+        /// curator can lift by switching the pool's guard off); too loose a one disables a check,
+        /// which leaves the pool where it would be without the guard. During an incident this is
+        /// the lever for loosening a threshold that holds a genuine move.
+        fn set_guard_config(ref self: ContractState, asset: ContractAddress, config: GuardConfig) {
+            self.assert_manager();
+            assert!(asset.is_non_zero(), "invalid-zero-asset");
+            let scale: u128 = SCALE.try_into().unwrap();
+            assert!(config.max_deviation <= scale, "invalid-max-deviation");
+            assert!(config.max_jump <= scale, "invalid-max-jump");
+            assert!(config.jump_hold <= MAX_JUMP_HOLD, "invalid-jump-hold");
+            // a threshold without a window never fires, and a window without a threshold measures
+            // nothing: either is a configuration mistake rather than a way to switch the check off
+            assert!((config.max_jump == 0) == (config.jump_hold == 0), "jump-hold-mismatch");
+            self.guard_configs.write(asset, config);
+            self.emit(SetGuardConfig { asset, config });
         }
 
         fn manager(self: @ContractState) -> ContractAddress {

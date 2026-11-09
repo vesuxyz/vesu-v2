@@ -5,18 +5,26 @@ use vesu::vendor::pragma::{AggregationMode, DataType, PragmaPricesResponse};
 #[starknet::interface]
 pub trait IMockChainlinkFeed<TContractState> {
     fn latest_round_data(self: @TContractState) -> Round;
+    fn round_data(self: @TContractState, round_id: felt252) -> Round;
     fn decimals(self: @TContractState) -> u8;
     fn set_answer(ref self: TContractState, answer: u128);
     fn set_updated_at(ref self: TContractState, updated_at: u64);
     fn set_should_panic(ref self: TContractState, should_panic: bool);
+    /// Archives the current latest round and starts a new one, as a feed update does. Round ids are
+    /// sequential, as on the Starknet proxies, so the archived round stays readable at `id - 1`.
+    fn push_round(ref self: TContractState, answer: u128, updated_at: u64);
 }
 
 /// Chainlink aggregator stand-in. `set_should_panic` turns every read into a revert, which is how
-/// the failure isolation of the router is exercised.
+/// the failure isolation of the router is exercised. `set_answer` / `set_updated_at` edit the latest
+/// round in place; `push_round` builds a history for the guard's jump check. A round that was never
+/// pushed (including the one before the first) reverts, as reading before a phase start does.
 #[starknet::contract]
 mod MockChainlinkFeed {
     use starknet::get_block_timestamp;
-    use starknet::storage::{StoragePointerReadAccess, StoragePointerWriteAccess};
+    use starknet::storage::{
+        Map, StorageMapReadAccess, StorageMapWriteAccess, StoragePointerReadAccess, StoragePointerWriteAccess,
+    };
     use vesu::test::mock_oracle_v2::IMockChainlinkFeed;
     use vesu::vendor::chainlink::Round;
 
@@ -27,24 +35,52 @@ mod MockChainlinkFeed {
         decimals: u8,
         should_panic: bool,
         updated_at_set: bool,
+        latest_id: felt252,
+        past_answers: Map<felt252, u128>,
+        past_updated_ats: Map<felt252, u64>,
     }
 
     #[constructor]
     fn constructor(ref self: ContractState, decimals: u8, answer: u128) {
         self.decimals.write(decimals);
         self.answer.write(answer);
+        self.latest_id.write(1);
+    }
+
+    #[generate_trait]
+    impl InternalImpl of InternalTrait {
+        fn latest(self: @ContractState) -> Round {
+            let updated_at = if self.updated_at_set.read() {
+                self.updated_at.read()
+            } else {
+                get_block_timestamp()
+            };
+            Round {
+                round_id: self.latest_id.read(),
+                answer: self.answer.read(),
+                block_num: 1,
+                started_at: updated_at,
+                updated_at,
+            }
+        }
     }
 
     #[abi(embed_v0)]
     impl MockChainlinkFeedImpl of IMockChainlinkFeed<ContractState> {
         fn latest_round_data(self: @ContractState) -> Round {
             assert!(!self.should_panic.read(), "mock-feed-panic");
-            let updated_at = if self.updated_at_set.read() {
-                self.updated_at.read()
-            } else {
-                get_block_timestamp()
-            };
-            Round { round_id: 1, answer: self.answer.read(), block_num: 1, started_at: updated_at, updated_at }
+            self.latest()
+        }
+
+        fn round_data(self: @ContractState, round_id: felt252) -> Round {
+            assert!(!self.should_panic.read(), "mock-feed-panic");
+            if round_id == self.latest_id.read() {
+                return self.latest();
+            }
+            let answer = self.past_answers.read(round_id);
+            assert!(answer != 0, "mock-round-missing");
+            let updated_at = self.past_updated_ats.read(round_id);
+            Round { round_id, answer, block_num: 1, started_at: updated_at, updated_at }
         }
 
         fn decimals(self: @ContractState) -> u8 {
@@ -62,6 +98,16 @@ mod MockChainlinkFeed {
 
         fn set_should_panic(ref self: ContractState, should_panic: bool) {
             self.should_panic.write(should_panic);
+        }
+
+        fn push_round(ref self: ContractState, answer: u128, updated_at: u64) {
+            let latest = self.latest();
+            self.past_answers.write(latest.round_id, latest.answer);
+            self.past_updated_ats.write(latest.round_id, latest.updated_at);
+            self.latest_id.write(latest.round_id + 1);
+            self.answer.write(answer);
+            self.updated_at.write(updated_at);
+            self.updated_at_set.write(true);
         }
     }
 }

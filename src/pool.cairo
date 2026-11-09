@@ -62,6 +62,8 @@ pub trait IPool<TContractState> {
     fn set_oracle(ref self: TContractState, oracle: ContractAddress);
     fn oracle(self: @TContractState) -> ContractAddress;
     fn price(self: @TContractState, asset: ContractAddress) -> AssetPrice;
+    fn set_price_guard(ref self: TContractState, enabled: bool);
+    fn price_guard(self: @TContractState) -> bool;
 
     // Fees
     fn set_fee_recipient(ref self: TContractState, fee_recipient: ContractAddress);
@@ -158,7 +160,7 @@ mod Pool {
     use starknet::storage::{
         Map, StorageMapReadAccess, StorageMapWriteAccess, StoragePointerReadAccess, StoragePointerWriteAccess,
     };
-    use starknet::syscalls::replace_class_syscall;
+    use starknet::syscalls::{call_contract_syscall, replace_class_syscall};
     use starknet::{
         ClassHash, ContractAddress, SyscallResultTrait, get_block_timestamp, get_caller_address, get_contract_address,
     };
@@ -176,6 +178,7 @@ mod Pool {
     use vesu::interest_rate_model::{InterestRateConfig, interest_rate_model_component};
     use vesu::math::pow_10;
     use vesu::oracle::{IOracleDispatcher, IOracleDispatcherTrait};
+    use vesu::oracle_v2::{IPriceGuardDispatcher, IPriceGuardDispatcherTrait};
     use vesu::packing::{
         AssetConfigPacking, PairPacking, PositionPacking, assert_storable_asset_config, assert_storable_pair_config,
     };
@@ -216,6 +219,9 @@ mod Pool {
         pending_curator: ContractAddress,
         // indicates whether the contract is paused
         paused: bool,
+        // whether liquidations and risk-raising actions wait for the oracle's `price_check`
+        // (Oracle_Redesign.md §6.7); off by default, so an upgraded pool behaves as before
+        price_guard: bool,
         // storage for the ownable component
         #[substorage(v0)]
         ownable: OwnableComponent::Storage,
@@ -307,6 +313,11 @@ mod Pool {
     }
 
     #[derive(Drop, starknet::Event)]
+    struct SetPriceGuard {
+        enabled: bool,
+    }
+
+    #[derive(Drop, starknet::Event)]
     struct SetPairConfig {
         #[key]
         collateral_asset: ContractAddress,
@@ -377,6 +388,7 @@ mod Pool {
         Donate: Donate,
         SetAssetConfig: SetAssetConfig,
         SetOracle: SetOracle,
+        SetPriceGuard: SetPriceGuard,
         SetPairConfig: SetPairConfig,
         ClaimFees: ClaimFees,
         SetFeeRecipient: SetFeeRecipient,
@@ -448,6 +460,27 @@ mod Pool {
         /// Asserts that the contract is not paused
         fn assert_not_paused(self: @ContractState) {
             assert!(!self.paused.read(), "contract-paused");
+        }
+
+        /// Asserts that the oracle confirms the price of both assets of a pair (Oracle_Redesign.md
+        /// §6.7). Only reached with the price guard enabled; the oracle then has to implement
+        /// `price_check`, which `set_price_guard` and `set_oracle` verify up front.
+        fn assert_prices_confirmed(
+            self: @ContractState, collateral_asset: ContractAddress, debt_asset: ContractAddress,
+        ) {
+            let guard = IPriceGuardDispatcher { contract_address: self.oracle.read() };
+            assert!(guard.price_check(collateral_asset).confirmed, "price-unconfirmed");
+            assert!(guard.price_check(debt_asset).confirmed, "price-unconfirmed");
+        }
+
+        /// Asserts that `oracle` answers `price_check`, so that enabling the guard (or repointing a
+        /// guarded pool) cannot leave every guarded action reverting on a missing entrypoint. Any
+        /// asset will do for the probe: an unrouted one is simply confirmed.
+        fn assert_supports_price_guard(self: @ContractState, oracle: ContractAddress) {
+            let mut calldata = array![];
+            Serde::serialize(@oracle, ref calldata);
+            let supported = call_contract_syscall(oracle, selector!("price_check"), calldata.span()).is_ok();
+            assert!(supported, "oracle-without-price-check");
         }
 
         /// Asserts that the caller is either:
@@ -913,6 +946,15 @@ mod Pool {
                 collateral_delta, collateral_shares_delta, debt_delta, nominal_debt_delta, ..,
             } = response;
 
+            // the price guard (§6.7) holds what raises a position's risk at a price it does not
+            // confirm: a borrow, or a collateral withdrawal while debt remains. Deposits, repayments
+            // and withdrawals from a debt-free position (earn positions included) never wait on it.
+            if self.price_guard.read()
+                && (debt_delta > Zero::zero() || collateral_delta < Zero::zero())
+                && context.position.nominal_debt != 0 {
+                self.assert_prices_confirmed(collateral_asset, debt_asset);
+            }
+
             self
                 .emit(
                     ModifyPosition {
@@ -951,6 +993,11 @@ mod Pool {
             assert!(
                 context.collateral_asset_price.is_valid && context.debt_asset_price.is_valid, "invalid-oracle",
             );
+            // and with the price guard enabled, a valid price must also be one the oracle confirms
+            // (§6.7): no sudden unexplained move, no disagreement with the reference
+            if self.price_guard.read() {
+                self.assert_prices_confirmed(collateral_asset, debt_asset);
+            }
 
             let (collateral, debt, bad_debt) = self
                 .compute_liquidation_amounts(context, min_collateral_to_receive, debt_to_repay);
@@ -1163,8 +1210,34 @@ mod Pool {
         /// * `oracle` - address of the oracle
         fn set_oracle(ref self: ContractState, oracle: ContractAddress) {
             assert!(get_caller_address() == self.curator.read(), "caller-not-curator");
+            // a guarded pool cannot be pointed at an oracle without `price_check`: every guarded
+            // action would revert. Switch the guard off first (e.g. when rolling back to `oracle.cairo`).
+            if self.price_guard.read() {
+                self.assert_supports_price_guard(oracle);
+            }
             self.oracle.write(oracle);
             self.emit(SetOracle { oracle });
+        }
+
+        /// Enables or disables the price guard (Oracle_Redesign.md §6.7). While enabled, liquidations,
+        /// borrows and collateral withdrawals from indebted positions require the oracle's
+        /// `price_check` to confirm both prices of the pair; deposits and repayments never do.
+        /// Point the pool at an oracle implementing `price_check` (`set_oracle`) before enabling it.
+        /// Not blocked by a pause, so the curator can lift a hold during an incident.
+        /// # Arguments
+        /// * `enabled` - whether the guard is enabled
+        fn set_price_guard(ref self: ContractState, enabled: bool) {
+            assert!(get_caller_address() == self.curator.read(), "caller-not-curator");
+            if enabled {
+                self.assert_supports_price_guard(self.oracle.read());
+            }
+            self.price_guard.write(enabled);
+            self.emit(SetPriceGuard { enabled });
+        }
+
+        /// Returns whether the price guard is enabled
+        fn price_guard(self: @ContractState) -> bool {
+            self.price_guard.read()
         }
 
         /// Returns the address of the oracle

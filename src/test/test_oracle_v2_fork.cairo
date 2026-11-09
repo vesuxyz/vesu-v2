@@ -23,7 +23,8 @@ mod TestOracleV2Fork {
         IOracleDispatcher, IOracleDispatcherTrait, IPragmaOracleDispatcher, IPragmaOracleDispatcherTrait,
     };
     use vesu::oracle_v2::{
-        ChainlinkConfig, IOracleV2Dispatcher, IOracleV2DispatcherTrait, PriceRouteKind, ScaledConfig,
+        ChainlinkConfig, GuardConfig, IOracleV2Dispatcher, IOracleV2DispatcherTrait, IPriceGuardDispatcher,
+        IPriceGuardDispatcherTrait, PriceRouteKind, ScaledConfig,
     };
     use vesu::pool::{IPoolDispatcher, IPoolDispatcherTrait};
     use vesu::test::mock_oracle_v2::{IMockChainlinkFeedDispatcher, IMockChainlinkFeedDispatcherTrait};
@@ -1549,5 +1550,80 @@ mod TestOracleV2Fork {
             assert!(env.oracle.route_kind(asset) == PriceRouteKind::Scaled, "expected a Scaled route");
         }
         assert!(env.oracle.route_kind(ekubo()) == PriceRouteKind::Pragma, "EKUBO must stay on Pragma in v1");
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // §6.7 The price guard against the September 4 2026 incident, at block 14,333,812 — inside the
+    // window in which 47 positions were liquidated (blocks 14,333,764 to 14,333,820). At this block
+    // Pragma's medians for BTC, WBTC, ETH, STRK and USDC read about half their market price, and the
+    // deployed oracle served exactly those numbers to the pools.
+    // ------------------------------------------------------------------------------------------
+
+    /// The router's Chainlink routes price every asset correctly at the incident block, the Pragma
+    /// reference reads what the deployed oracle served the pools, and `price_check` refuses to
+    /// confirm any of them. Two things follow: a pool reading the router would not have seen the bad
+    /// price at all, and the one place the bad Pragma numbers still reach — the reference — can only
+    /// hold liquidations, never trigger them.
+    ///
+    /// Observed at this block: Chainlink BTC 80,884.20 / WBTC 80,672.17 / ETH 2,502.90 / STRK 0.02731
+    /// / USDC 0.99986; Pragma BTC 39,713.53 / WBTC 39,649.31 / ETH 1,229.35 / STRK 0.01341 / USDC 0.49095.
+    #[test]
+    #[fork("Sep4Incident")]
+    fn test_fork_september_4_the_guard_holds_on_the_bad_pragma_prices() {
+        let env = setup();
+        let guard = IPriceGuardDispatcher { contract_address: env.oracle.contract_address };
+
+        // (asset, Chainlink feed, staleness bound, price band low/high in whole USD x 1e5, deviation bound %)
+        let cases: Array<(ContractAddress, ContractAddress, u64, u256, u256, u256)> = array![
+            (tbtc(), btc_usd_feed(), VOLATILE_STALENESS, 7_500_000_000, 8_500_000_000, 3),
+            (wbtc(), wbtc_usd_feed(), VOLATILE_STALENESS, 7_500_000_000, 8_500_000_000, 3),
+            (eth(), eth_usd_feed(), VOLATILE_STALENESS, 240_000_000, 260_000_000, 3),
+            (strk(), strk_usd_feed(), VOLATILE_STALENESS, 2_500, 3_000, 5),
+            (usdc(), usdc_usd_feed(), STABLE_STALENESS, 99_000, 101_000, 2),
+        ];
+
+        for (asset, feed, staleness, low, high, max_deviation) in cases {
+            add_chainlink(env, asset, feed, staleness);
+            // the reference is the deployed oracle's own Pragma config for the asset
+            cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+            env.oracle.set_reference_pragma_config(asset, live_oracle().oracle_config(asset));
+            cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+            env
+                .oracle
+                .set_guard_config(
+                    asset,
+                    GuardConfig {
+                        max_deviation: (max_deviation * PERCENT).try_into().unwrap(),
+                        max_jump: (10 * PERCENT).try_into().unwrap(),
+                        jump_hold: 600,
+                    },
+                );
+
+            // Chainlink: valid and at the market price
+            let routed = env.price_oracle.price(asset);
+            assert!(routed.is_valid, "the Chainlink route must be valid at the incident block");
+            let unit = SCALE / 100_000;
+            assert!(
+                routed.value >= low * unit && routed.value <= high * unit,
+                "the Chainlink price must be the market price, got {}",
+                routed.value,
+            );
+
+            // the reference reads exactly what the deployed oracle served the pools: about half
+            let reference = env.oracle.reference_price(asset);
+            let served = live_price().price(asset);
+            assert!(reference.is_valid && served.is_valid, "Pragma passed its own source-count check");
+            assert!(reference.value == served.value, "the reference must be the price the pools read");
+            let ratio = reference.value * 100 / routed.value;
+            assert!(ratio >= 45 && ratio <= 55, "Pragma must read about half, got {}%", ratio);
+
+            // the guard does not confirm it, on the deviation alone: Chainlink itself did not move
+            let check = guard.price_check(asset);
+            assert!(!check.confirmed, "the guard must hold liquidations at the incident block");
+            assert!(check.has_reference, "the deviation must be measured");
+            assert!(check.deviation >= 45 * PERCENT && check.deviation <= 55 * PERCENT, "deviation must be ~50%");
+            assert!(check.has_history, "the Chainlink history must be readable on mainnet");
+            assert!(check.jump <= PERCENT, "Chainlink must not have moved more than 1% within the hold");
+        }
     }
 }
