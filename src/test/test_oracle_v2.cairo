@@ -1107,6 +1107,154 @@ mod TestOracleV2 {
     }
 
     // ------------------------------------------------------------------------------------------
+    // §6.6 Reference deviation: an independent Pragma price watched against the routed one. A
+    // monitoring view only, so nothing about the reference may change what `price()` returns.
+    // ------------------------------------------------------------------------------------------
+
+    const REFERENCE_KEY: felt252 = 'REF/USD';
+
+    fn reference_config(timeout: u64) -> OracleConfig {
+        OracleConfig { pragma_key: REFERENCE_KEY, ..pragma_config_with(timeout, 2) }
+    }
+
+    fn set_reference(env: Env, asset: ContractAddress, config: OracleConfig) {
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env.oracle.set_reference_pragma_config(asset, config);
+    }
+
+    #[test]
+    fn test_reference_deviation_measures_the_gap_to_the_routed_price() {
+        let env = setup();
+        // routed: Chainlink at 3000.00000000; reference: Pragma 1% above
+        let (asset, _) = setup_usd_asset(env, 18, 300_000_000_000);
+        env.pragma.set_price(REFERENCE_KEY, 3030 * SCALE.try_into().unwrap());
+        set_reference(env, asset, reference_config(3600));
+
+        assert!(env.oracle.reference_price(asset).value == 3030 * SCALE, "reference not read from Pragma");
+        let (deviation, is_valid) = env.oracle.reference_deviation(asset);
+        assert!(is_valid, "deviation should be valid while both prices are");
+        assert!(deviation == PERCENT, "a 30 gap on 3000 is 1%");
+
+        // a reference below the routed price reports the same magnitude
+        env.pragma.set_price(REFERENCE_KEY, 2970 * SCALE.try_into().unwrap());
+        let (deviation, _) = env.oracle.reference_deviation(asset);
+        assert!(deviation == PERCENT, "deviation must be an absolute value");
+    }
+
+    /// The comparison is against what the pools read, so for a composite route it is the composed
+    /// price, not one of its legs.
+    #[test]
+    fn test_reference_deviation_uses_the_composed_price() {
+        let env = setup();
+        // underlying at $2, wrapper worth 1.1 underlying: the pools read $2.20
+        let (underlying, _) = setup_usd_asset(env, 18, 200_000_000);
+        let wrapper = deploy_wrapper(underlying, 18, 1_100_000_000_000_000_000);
+        let asset = wrapper.contract_address;
+        add_scaled(env, asset, scaled_config(underlying, asset, 1_000_000_000_000, 2 * SCALE.try_into().unwrap()));
+        env.pragma.set_price(REFERENCE_KEY, (2 * SCALE * 11 / 10).try_into().unwrap());
+        set_reference(env, asset, reference_config(3600));
+
+        let (deviation, is_valid) = env.oracle.reference_deviation(asset);
+        assert!(is_valid && deviation == 0, "a reference matching the composed price deviates by zero");
+    }
+
+    #[test]
+    fn test_reference_never_changes_the_routed_price() {
+        let env = setup();
+        let (asset, _) = setup_usd_asset(env, 18, 300_000_000_000);
+        let before = env.price_oracle.price(asset);
+
+        // a wildly divergent reference must neither move nor invalidate the routed price
+        env.pragma.set_price(REFERENCE_KEY, SCALE.try_into().unwrap());
+        set_reference(env, asset, reference_config(3600));
+        let (deviation, _) = env.oracle.reference_deviation(asset);
+        assert!(deviation > 99 * PERCENT, "fixture should diverge by nearly 100%");
+        let after = env.price_oracle.price(asset);
+        assert!(after.value == before.value && after.is_valid, "a divergent reference must not move the price");
+
+        // nor must a dead one
+        env.pragma.set_price(REFERENCE_KEY, 0);
+        let after = env.price_oracle.price(asset);
+        assert!(after.value == before.value && after.is_valid, "an invalid reference must not invalidate the price");
+    }
+
+    #[test]
+    fn test_reference_deviation_needs_both_prices() {
+        let env = setup();
+        let (asset, feed) = setup_usd_asset(env, 18, 300_000_000_000);
+
+        let (_, is_valid) = env.oracle.reference_deviation(asset);
+        assert!(!is_valid, "no deviation without a reference");
+        assert!(!env.oracle.reference_price(asset).is_valid, "an unset reference must price invalid");
+
+        env.pragma.set_price(REFERENCE_KEY, 3000 * SCALE.try_into().unwrap());
+        set_reference(env, asset, reference_config(3600));
+        let (deviation, is_valid) = env.oracle.reference_deviation(asset);
+        assert!(is_valid && deviation == 0, "matching sources deviate by zero");
+
+        // a stale reference
+        env.pragma.set_last_updated_timestamp(REFERENCE_KEY, START_TIME - 3601);
+        let (_, is_valid) = env.oracle.reference_deviation(asset);
+        assert!(!is_valid, "a stale reference must not report a deviation");
+
+        // a stale routed price, with the reference fresh again (the mock reports "now" for 0)
+        env.pragma.set_last_updated_timestamp(REFERENCE_KEY, 0);
+        feed.set_updated_at(START_TIME);
+        start_cheat_block_timestamp_global(START_TIME + 3601);
+        assert!(env.oracle.reference_price(asset).is_valid, "reference should be fresh");
+        let (_, is_valid) = env.oracle.reference_deviation(asset);
+        assert!(!is_valid, "a stale routed price must not report a deviation");
+    }
+
+    #[test]
+    fn test_reference_config_is_immediate_and_clearable() {
+        let env = setup();
+        let (asset, _) = setup_usd_asset(env, 18, 300_000_000_000);
+        env.pragma.set_price(REFERENCE_KEY, 3000 * SCALE.try_into().unwrap());
+
+        let config = reference_config(3600);
+        let mut spy = spy_events();
+        set_reference(env, asset, config);
+        spy
+            .assert_emitted(
+                @array![
+                    (
+                        env.oracle.contract_address,
+                        OracleV2::Event::SetReferencePragmaConfig(OracleV2::SetReferencePragmaConfig { asset, config }),
+                    ),
+                ],
+            );
+        // live at once, and no route change was staged or applied
+        assert!(env.oracle.reference_pragma_config(asset) == config, "reference config not stored");
+        assert!(env.oracle.reference_price(asset).is_valid, "reference should be live without a timelock");
+        let (is_pending, _, _) = env.oracle.pending_route_change(asset);
+        assert!(!is_pending, "setting a reference must not stage a route change");
+        assert!(env.oracle.route_kind(asset) == PriceRouteKind::Chainlink, "the route must be untouched");
+
+        // a zero key clears it
+        set_reference(env, asset, OracleConfig { pragma_key: 0, ..config });
+        assert!(env.oracle.reference_pragma_config(asset).pragma_key == 0, "reference not cleared");
+        assert!(!env.oracle.reference_price(asset).is_valid, "a cleared reference must price invalid");
+    }
+
+    #[test]
+    #[should_panic(expected: "caller-not-manager")]
+    fn test_reference_config_is_manager_only() {
+        let env = setup();
+        let (asset, _) = setup_usd_asset(env, 18, 300_000_000_000);
+        cheat_caller_address(env.oracle.contract_address, alice(), CheatSpan::TargetCalls(1));
+        env.oracle.set_reference_pragma_config(asset, reference_config(3600));
+    }
+
+    #[test]
+    #[should_panic(expected: "pragma-twap-not-supported")]
+    fn test_reference_config_rejects_a_twap() {
+        let env = setup();
+        let (asset, _) = setup_usd_asset(env, 18, 300_000_000_000);
+        set_reference(env, asset, OracleConfig { start_time_offset: 3600, time_window: 1800, ..reference_config(3600) });
+    }
+
+    // ------------------------------------------------------------------------------------------
     // §11.7 Failure isolation
     // ------------------------------------------------------------------------------------------
 

@@ -100,6 +100,12 @@ pub trait IOracleV2<TContractState> {
     fn twap(self: @TContractState, asset: ContractAddress, period: u64) -> (u256, bool);
     /// [SCALE] deviation of the short window TWAP from the configured window; monitoring only
     fn spot_deviation(self: @TContractState, asset: ContractAddress) -> (u256, bool);
+    /// Pragma config read only by `reference_price` and `reference_deviation`, never by `price()`
+    fn reference_pragma_config(self: @TContractState, asset: ContractAddress) -> OracleConfig;
+    /// independent Pragma price of `asset`; monitoring only, never used to price a position
+    fn reference_price(self: @TContractState, asset: ContractAddress) -> AssetPrice;
+    /// [SCALE] deviation of the reference price from the routed price; monitoring only
+    fn reference_deviation(self: @TContractState, asset: ContractAddress) -> (u256, bool);
 
     fn add_chainlink_asset(ref self: TContractState, asset: ContractAddress, config: ChainlinkConfig);
     fn add_scaled_asset(ref self: TContractState, asset: ContractAddress, config: ScaledConfig);
@@ -119,6 +125,10 @@ pub trait IOracleV2<TContractState> {
     /// manager only: re-anchors to the rate the wrapper currently reports, both to tighten a stale
     /// cone and to re-accept a rate that has left it after a loss event
     fn reanchor(ref self: TContractState, asset: ContractAddress);
+
+    /// manager only and immediate, as it never reaches `price()`: sets the reference config of
+    /// `asset`, or clears it when `pragma_key` is zero
+    fn set_reference_pragma_config(ref self: TContractState, asset: ContractAddress, config: OracleConfig);
 
     fn manager(self: @TContractState) -> ContractAddress;
     fn pending_manager(self: @TContractState) -> ContractAddress;
@@ -171,6 +181,10 @@ pub mod OracleV2 {
         scaled_configs: Map<ContractAddress, ScaledConfig>,
         ekubo_configs: Map<ContractAddress, EkuboConfig>,
         pragma_configs: Map<ContractAddress, OracleConfig>,
+        // asset -> Pragma config read only by the monitoring views `reference_price` and
+        // `reference_deviation`, so an independent source can be watched against the routed one
+        // without ever pricing a position
+        reference_pragma_configs: Map<ContractAddress, OracleConfig>,
         // pending (timelocked) route changes; asset -> (kind, eta). `pending_active` is the gate,
         // not `pending_kinds`, because `None` is itself a proposable kind (a delisting).
         pending_active: Map<ContractAddress, bool>,
@@ -235,6 +249,13 @@ pub mod OracleV2 {
     }
 
     #[derive(Drop, starknet::Event)]
+    pub struct SetReferencePragmaConfig {
+        #[key]
+        pub asset: ContractAddress,
+        pub config: OracleConfig,
+    }
+
+    #[derive(Drop, starknet::Event)]
     pub struct ProposeRouteChange {
         #[key]
         pub asset: ContractAddress,
@@ -289,6 +310,7 @@ pub mod OracleV2 {
         SetScaledConfig: SetScaledConfig,
         SetEkuboConfig: SetEkuboConfig,
         SetPragmaConfig: SetPragmaConfig,
+        SetReferencePragmaConfig: SetReferencePragmaConfig,
         ProposeRouteChange: ProposeRouteChange,
         CancelRouteChange: CancelRouteChange,
         SetAnchor: SetAnchor,
@@ -519,10 +541,11 @@ pub mod OracleV2 {
         /// window whose job the `EkuboTwap` kind now does with a source the router can reason about.
         /// `start_time_offset` and `time_window` are therefore rejected at configuration time rather
         /// than ignored, so a TWAP-shaped config cannot silently resolve to spot.
-        fn price_pragma(self: @ContractState, asset: ContractAddress) -> AssetPrice {
-            let OracleConfig {
-                pragma_key, timeout, number_of_sources, aggregation_mode, ..,
-            } = self.pragma_configs.read(asset);
+        ///
+        /// Takes the config rather than the asset because it serves two maps: the route's own
+        /// `pragma_configs` and the monitoring-only `reference_pragma_configs`.
+        fn price_pragma(self: @ContractState, config: OracleConfig) -> AssetPrice {
+            let OracleConfig { pragma_key, timeout, number_of_sources, aggregation_mode, .. } = config;
             if pragma_key.is_zero() {
                 return invalid();
             }
@@ -577,7 +600,7 @@ pub mod OracleV2 {
         fn resolve(self: @ContractState, asset: ContractAddress, terminal_only: bool) -> AssetPrice {
             match self.routes.read(asset) {
                 PriceRouteKind::None => invalid(),
-                PriceRouteKind::Pragma => self.price_pragma(asset),
+                PriceRouteKind::Pragma => self.price_pragma(self.pragma_configs.read(asset)),
                 PriceRouteKind::Chainlink => {
                     let config = self.chainlink_configs.read(asset);
                     let (ratio, ratio_is_valid) = self.chainlink_ratio(config);
@@ -855,6 +878,34 @@ pub mod OracleV2 {
             (u256_mul_div(delta, SCALE, window_ratio, Rounding::Floor), true)
         }
 
+        fn reference_pragma_config(self: @ContractState, asset: ContractAddress) -> OracleConfig {
+            self.reference_pragma_configs.read(asset)
+        }
+
+        fn reference_price(self: @ContractState, asset: ContractAddress) -> AssetPrice {
+            self.price_pragma(self.reference_pragma_configs.read(asset))
+        }
+
+        /// Deviation of the reference from the price the pools actually read, relative to the
+        /// latter. A view for the monitoring stack (§6.6, §9), deliberately never an invalidation
+        /// rule: an invalid price blocks liquidations too (§6.0), so a rule that fires whenever two
+        /// sources drift apart would freeze markets on ordinary feed lag and hand anyone able to
+        /// move one source a way to freeze them on demand. A sustained deviation resolves to a
+        /// pool pause by the `pausing_agent` instead.
+        fn reference_deviation(self: @ContractState, asset: ContractAddress) -> (u256, bool) {
+            let routed = self.resolve(asset, false);
+            let reference = self.price_pragma(self.reference_pragma_configs.read(asset));
+            if !routed.is_valid || !reference.is_valid || routed.value == 0 {
+                return (0, false);
+            }
+            let delta = if reference.value > routed.value {
+                reference.value - routed.value
+            } else {
+                routed.value - reference.value
+            };
+            (u256_mul_div(delta, SCALE, routed.value, Rounding::Floor), true)
+        }
+
         /// Lists a new asset. Only valid while the asset has no route, so listing can never
         /// affect an existing market; every later change goes through `propose_*` / `apply`.
         fn add_chainlink_asset(ref self: ContractState, asset: ContractAddress, config: ChainlinkConfig) {
@@ -1007,6 +1058,22 @@ pub mod OracleV2 {
             self.assert_manager();
             assert!(self.routes.read(asset) == PriceRouteKind::Scaled, "not-a-scaled-route");
             self.write_anchor(asset, self.scaled_configs.read(asset));
+        }
+
+        /// Immediate rather than timelocked: the reference never reaches `price()`, so changing it
+        /// cannot reprice collateral. The worst a wrong reference does is raise a false deviation
+        /// alert, which is a prompt for human review, not a market freeze. A zero `pragma_key`
+        /// clears it; anything else must pass the same checks as a Pragma route.
+        fn set_reference_pragma_config(ref self: ContractState, asset: ContractAddress, config: OracleConfig) {
+            self.assert_manager();
+            assert!(asset.is_non_zero(), "invalid-zero-asset");
+            let config = if config.pragma_key.is_zero() {
+                zero_pragma_config()
+            } else {
+                self.validated_pragma_config(config)
+            };
+            self.reference_pragma_configs.write(asset, config);
+            self.emit(SetReferencePragmaConfig { asset, config });
         }
 
         fn manager(self: @ContractState) -> ContractAddress {
