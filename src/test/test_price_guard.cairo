@@ -486,6 +486,7 @@ mod TestPriceGuard {
                     max_growth_per_second: 1_000_000_000_000,
                     min_rate_ratio: 990_000_000_000_000_000,
                     max_rate: 2 * SCALE.try_into().unwrap(),
+                    anchor_headroom: 0,
                 },
             );
         assert!(env.guard.price_check(xstrk).confirmed, "fixture: nothing has moved");

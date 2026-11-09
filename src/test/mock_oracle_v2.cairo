@@ -203,17 +203,26 @@ pub trait IMockWideDecimalsPragma<TContractState> {
     fn get_data(self: @TContractState, data_type: DataType, aggregation_mode: AggregationMode) -> PragmaPricesResponse;
 }
 
-/// Pragma stand-in answering with a `decimals` outside `MAX_DECIMALS`. The value is supplied by the
-/// source at read time and feeds `pow_10` directly, so it is the one exponent on the price path that
-/// no configuration-time check can bound.
+/// Pragma stand-in answering a raw price of 1 with the `decimals` it was deployed with: outside
+/// `MAX_DECIMALS` (the value is supplied by the source at read time and feeds `pow_10` directly, so it
+/// is the one exponent on the price path that no configuration-time check can bound), or inside it but
+/// above 18, where the price normalises to zero.
 #[starknet::contract]
 mod MockWideDecimalsPragma {
     use starknet::get_block_timestamp;
+    use starknet::storage::{StoragePointerReadAccess, StoragePointerWriteAccess};
     use vesu::test::mock_oracle_v2::IMockWideDecimalsPragma;
     use vesu::vendor::pragma::{AggregationMode, DataType, PragmaPricesResponse};
 
     #[storage]
-    struct Storage {}
+    struct Storage {
+        decimals: u32,
+    }
+
+    #[constructor]
+    fn constructor(ref self: ContractState, decimals: u32) {
+        self.decimals.write(decimals);
+    }
 
     #[abi(embed_v0)]
     impl MockWideDecimalsPragmaImpl of IMockWideDecimalsPragma<ContractState> {
@@ -222,7 +231,7 @@ mod MockWideDecimalsPragma {
         ) -> PragmaPricesResponse {
             PragmaPricesResponse {
                 price: 1,
-                decimals: 100,
+                decimals: self.decimals.read(),
                 last_updated_timestamp: get_block_timestamp(),
                 num_sources_aggregated: 5,
                 expiration_timestamp: Option::None,

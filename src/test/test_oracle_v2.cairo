@@ -17,7 +17,8 @@ mod TestOracleV2 {
         IOracleDispatcher, IOracleDispatcherTrait, IPragmaOracleDispatcher, IPragmaOracleDispatcherTrait, OracleConfig,
     };
     use vesu::oracle_v2::{
-        ChainlinkConfig, IOracleV2Dispatcher, IOracleV2DispatcherTrait, OracleV2, PriceRouteKind, ScaledConfig,
+        ChainlinkConfig, IOracleV2Dispatcher, IOracleV2DispatcherTrait, OracleV2, PriceRouteKind, ROUTE_CHANGE_GRACE,
+        ScaledConfig,
     };
     use vesu::pool::{IPoolDispatcher, IPoolDispatcherTrait};
     // the summary-stats contract is still a constructor argument of the *legacy* oracle, which the
@@ -115,6 +116,7 @@ mod TestOracleV2 {
             max_growth_per_second,
             min_rate_ratio: 990_000_000_000_000_000, // 0.99
             max_rate,
+            anchor_headroom: 0,
         }
     }
 
@@ -701,6 +703,76 @@ mod TestOracleV2 {
         assert!(!env.price_oracle.price(asset).is_valid, "rate above max_rate must be invalid");
     }
 
+    fn setup_scaled_with_headroom(
+        env: Env, max_growth_per_second: u128, anchor_headroom: u128,
+    ) -> (ContractAddress, IMockERC4626Dispatcher) {
+        let (underlying, _) = setup_usd_asset(env, 18, 100_000_000);
+        let wrapper = deploy_wrapper(underlying, 18, SCALE);
+        let asset = wrapper.contract_address;
+        add_scaled(
+            env,
+            asset,
+            ScaledConfig {
+                anchor_headroom,
+                ..scaled_config(underlying, asset, max_growth_per_second, 2 * SCALE.try_into().unwrap()),
+            },
+        );
+        (asset, wrapper)
+    }
+
+    /// A wrapper credits yield in discrete steps, not continuously. Without headroom the first credit
+    /// after an anchor sits above a ceiling that has had no time to grow, and the asset is invalid until
+    /// the slope catches up (about six hours for a day of xSTRK yield at 1e10/s). The headroom admits it.
+    #[test]
+    fn test_anchor_headroom_admits_a_discrete_credit_right_after_the_anchor() {
+        let env = setup();
+        let growth: u128 = 10_000_000_000; // config.ts maxGrowthPerSecond
+        let headroom: u128 = 1_000_000_000_000_000; // config.ts anchorHeadroom, 0.1%
+        let (asset, wrapper) = setup_scaled_with_headroom(env, growth, headroom);
+
+        // one day of xSTRK yield (6.86%/yr -> 0.0188%), credited one hour after the anchor
+        let step: u128 = 188_000_000_000_000;
+        start_cheat_block_timestamp_global(START_TIME + 3600);
+        wrapper.set_assets_per_share((SCALE.try_into().unwrap() + step).into());
+        assert!(env.price_oracle.price(asset).is_valid, "a credit inside the headroom must be valid");
+
+        // the ceiling is anchor + headroom + slope x elapsed
+        wrapper.set_assets_per_share((SCALE.try_into().unwrap() + headroom + growth * 3600).into());
+        assert!(env.price_oracle.price(asset).is_valid, "rate on the raised ceiling must be valid");
+        wrapper.set_assets_per_share((SCALE.try_into().unwrap() + headroom + growth * 3600 + 1).into());
+        assert!(!env.price_oracle.price(asset).is_valid, "rate above the raised ceiling must be invalid");
+    }
+
+    /// The same credit with no headroom is out of the cone, which is the behaviour the headroom fixes.
+    #[test]
+    fn test_without_headroom_a_discrete_credit_right_after_the_anchor_is_invalid() {
+        let env = setup();
+        let (asset, wrapper) = setup_scaled_with_headroom(env, 10_000_000_000, 0);
+        start_cheat_block_timestamp_global(START_TIME + 3600);
+        wrapper.set_assets_per_share((SCALE.try_into().unwrap() + 188_000_000_000_000_u128).into());
+        assert!(!env.price_oracle.price(asset).is_valid, "fixture: no headroom, the credit is out of the cone");
+        start_cheat_block_timestamp_global(START_TIME + 18_800);
+        assert!(env.price_oracle.price(asset).is_valid, "the slope admits it 5.2h after the anchor");
+    }
+
+    #[test]
+    fn test_anchor_headroom_is_still_capped_by_max_rate() {
+        let env = setup();
+        let (asset, wrapper) = setup_scaled_with_headroom(env, 1_000_000_000_000, 100_000_000_000_000_000);
+        start_cheat_block_timestamp_global(START_TIME + 10_000_000);
+        wrapper.set_assets_per_share(2 * SCALE);
+        assert!(env.price_oracle.price(asset).is_valid, "rate at max_rate must be valid");
+        wrapper.set_assets_per_share(2 * SCALE + 1);
+        assert!(!env.price_oracle.price(asset).is_valid, "rate above max_rate must be invalid");
+    }
+
+    #[test]
+    #[should_panic(expected: "invalid-anchor-headroom")]
+    fn test_scaled_route_rejects_an_anchor_headroom_above_the_bound() {
+        let env = setup();
+        setup_scaled_with_headroom(env, 1_000_000_000_000, 100_000_000_000_000_001);
+    }
+
     /// The anchor refresh is manager only. It is not permissionless because each refresh restates
     /// the floor as `ref_rate * min_rate_ratio`: repeated refreshes walk the floor down
     /// multiplicatively, and there is no `min_rate` to stop that the way `max_rate` caps the ceiling.
@@ -1138,9 +1210,92 @@ mod TestOracleV2 {
         );
     }
 
+    /// A reference that cannot go stale would keep measuring after its publishers stopped and hold
+    /// guarded actions indefinitely as the routed price drifts away from the frozen value.
+    #[test]
+    #[should_panic(expected: "reference-timeout-must-be-set")]
+    fn test_reference_config_rejects_a_zero_timeout() {
+        let env = setup();
+        let (asset, _) = setup_usd_asset(env, 18, 300_000_000_000);
+        set_reference(env, asset, reference_config(0));
+    }
+
+    #[test]
+    #[should_panic(expected: "reference-sources-must-be-set")]
+    fn test_reference_config_rejects_a_zero_source_floor() {
+        let env = setup();
+        let (asset, _) = setup_usd_asset(env, 18, 300_000_000_000);
+        set_reference(env, asset, OracleConfig { number_of_sources: 0, ..reference_config(3600) });
+    }
+
+    /// A raw answer that floors to zero once normalised (1 at 30 decimals, within `MAX_DECIMALS`) is
+    /// fresh and sufficiently sourced, but a zero price must not be valid: a debt priced at zero
+    /// would borrow against nothing.
+    #[test]
+    fn test_pragma_price_normalising_to_zero_is_invalid() {
+        start_cheat_block_timestamp_global(START_TIME);
+        let pragma = deploy_with_args("MockWideDecimalsPragma", array![30]);
+        let address = deploy_with_args(
+            "OracleV2", array![owner().into(), manager().into(), pragma.into(), TIMELOCK.into()],
+        );
+        let oracle = IOracleV2Dispatcher { contract_address: address };
+        let asset = deploy_asset_with_decimals(alice(), 18).contract_address;
+        cheat_caller_address(address, manager(), CheatSpan::TargetCalls(1));
+        oracle.add_pragma_asset(asset, pragma_config_with(3600, 2));
+
+        let price = IOracleDispatcher { contract_address: address }.price(asset);
+        assert!(price.value == 0 && !price.is_valid, "a price that normalises to zero must be invalid");
+    }
+
     // ------------------------------------------------------------------------------------------
     // §11.7 Failure isolation
     // ------------------------------------------------------------------------------------------
+
+    /// Two legs answering near u128::MAX (8 decimals) multiply to about 1e79 in `compose`. A panicking
+    /// `u256_mul_div` there would revert `price()`, and with it every pool interaction on the pair.
+    #[test]
+    fn test_composite_overflow_is_invalid_not_reverting() {
+        let env = setup();
+        let max: u128 = 340282366920938463463374607431768211455;
+        let (quote, _) = setup_usd_asset(env, 18, max);
+        let asset = deploy_asset_with_decimals(alice(), 18).contract_address;
+        let feed = deploy_feed(8, max);
+        add_chainlink(env, asset, chainlink_config(feed.contract_address, 3600, quote));
+        let price = env.price_oracle.price(asset);
+        assert!(!price.is_valid && price.value == 0, "an unrepresentable composite price must be invalid");
+
+        // a ratio two orders of magnitude lower brings the product under 2^256: representable, so valid
+        feed.set_answer(1_000_000_000_000_000_000_000_000_000_000_000_000); // 1e36
+        assert!(env.price_oracle.price(asset).is_valid, "a representable composite price must be valid");
+    }
+
+    /// A wrapper answering an absurd rate is outside the cone and must be invalid, not a revert, both
+    /// when `rate x base` does not fit a u256 and when the rate itself does not (base $100k, 8 decimals).
+    #[test]
+    fn test_scaled_overflow_is_invalid_not_reverting() {
+        let env = setup();
+        let (base, _) = setup_usd_asset(env, 8, 10_000_000_000_000); // $100,000
+        let wrapper = deploy_wrapper(base, 8, 100_000_000); // rate 1.0
+        let asset = wrapper.contract_address;
+        add_scaled(env, asset, scaled_config(base, asset, 10_000_000_000, 2 * SCALE.try_into().unwrap()));
+        assert!(env.price_oracle.price(asset).is_valid, "fixture: valid at listing");
+
+        wrapper
+            .set_assets_per_share(
+                1_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000,
+            ); // 1e66: the composed value overflows
+        let price = env.price_oracle.price(asset);
+        assert!(!price.is_valid && price.value == 0, "an unrepresentable composed price must be invalid");
+
+        wrapper
+            .set_assets_per_share(
+                100_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000_000,
+            ); // 1e68: the normalised rate itself overflows
+        let price = env.price_oracle.price(asset);
+        assert!(!price.is_valid && price.value == 0, "an unrepresentable rate must be invalid");
+        let (rate, in_bounds) = env.oracle.conversion_rate(asset);
+        assert!(rate == 0 && !in_bounds, "the monitoring view must report it the same way");
+    }
 
     #[test]
     fn test_panicking_feed_is_invalid_not_reverting() {
@@ -1454,6 +1609,115 @@ mod TestOracleV2 {
         env.oracle.apply_route_change(asset);
     }
 
+    /// The timelock is a notice period. A proposal that is not applied within the grace window after
+    /// its ETA expires, so a change left pending for months cannot land without a fresh notice.
+    #[test]
+    #[should_panic(expected: "route-change-expired")]
+    fn test_route_change_expires_after_the_grace_window() {
+        let env = setup();
+        let (asset, _) = setup_usd_asset(env, 18, 100_000_000);
+        let feed = deploy_feed(8, 200_000_000);
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env.oracle.propose_chainlink_route(asset, chainlink_config(feed.contract_address, 3600, Zero::zero()));
+
+        start_cheat_block_timestamp_global(START_TIME + TIMELOCK + ROUTE_CHANGE_GRACE + 1);
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env.oracle.apply_route_change(asset);
+    }
+
+    #[test]
+    fn test_route_change_applies_at_the_end_of_the_grace_window() {
+        let env = setup();
+        let (asset, _) = setup_usd_asset(env, 18, 100_000_000);
+        let feed = deploy_feed(8, 200_000_000);
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env.oracle.propose_chainlink_route(asset, chainlink_config(feed.contract_address, 3600, Zero::zero()));
+
+        start_cheat_block_timestamp_global(START_TIME + TIMELOCK + ROUTE_CHANGE_GRACE);
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env.oracle.apply_route_change(asset);
+        assert!(env.price_oracle.price(asset).value == 2 * SCALE, "route not changed");
+    }
+
+    /// An expired proposal can still be cancelled, and a fresh proposal restarts the clock.
+    #[test]
+    fn test_an_expired_route_change_can_be_cancelled_and_reproposed() {
+        let env = setup();
+        let (asset, _) = setup_usd_asset(env, 18, 100_000_000);
+        let feed = deploy_feed(8, 200_000_000);
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env.oracle.propose_chainlink_route(asset, chainlink_config(feed.contract_address, 3600, Zero::zero()));
+
+        let late = START_TIME + TIMELOCK + ROUTE_CHANGE_GRACE + 1;
+        start_cheat_block_timestamp_global(late);
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env.oracle.cancel_route_change(asset);
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env.oracle.propose_chainlink_route(asset, chainlink_config(feed.contract_address, 3600, Zero::zero()));
+        let (is_pending, _, eta) = env.oracle.pending_route_change(asset);
+        assert!(is_pending && eta == late + TIMELOCK, "a fresh proposal must restart the timelock");
+
+        start_cheat_block_timestamp_global(late + TIMELOCK);
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env.oracle.apply_route_change(asset);
+        assert!(env.price_oracle.price(asset).value == 2 * SCALE, "route not changed");
+    }
+
+    /// The quote leg is checked when a change is proposed and again when it is applied: a quote asset
+    /// repointed to a composite route in between fails loudly instead of landing a route that can only
+    /// price invalid.
+    #[test]
+    #[should_panic(expected: "quote-asset-not-terminal")]
+    fn test_apply_rechecks_that_the_quote_leg_is_still_terminal() {
+        let env = setup();
+        let (eth, _) = setup_usd_asset(env, 18, 300_000_000_000);
+        let (usdc, _) = setup_usd_asset(env, 6, 100_000_000);
+        let (wsteth, _) = setup_usd_asset(env, 18, 350_000_000_000);
+
+        // wstETH is to compose over ETH, which is terminal when proposed ...
+        let ratio_feed = deploy_feed(18, 1_150_000_000_000_000_000);
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env.oracle.propose_chainlink_route(wsteth, chainlink_config(ratio_feed.contract_address, 3600, eth));
+        // ... while ETH is independently repointed to compose over USDC
+        let eth_usdc_feed = deploy_feed(8, 300_000_000_000);
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env.oracle.propose_chainlink_route(eth, chainlink_config(eth_usdc_feed.contract_address, 3600, usdc));
+
+        start_cheat_block_timestamp_global(START_TIME + TIMELOCK);
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env.oracle.apply_route_change(eth);
+        assert!(env.oracle.chainlink_config(eth).quote_asset == usdc, "fixture: ETH is now a composite route");
+
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env.oracle.apply_route_change(wsteth);
+    }
+
+    /// The same re-check guards a Scaled route's base leg.
+    #[test]
+    #[should_panic(expected: "quote-asset-not-terminal")]
+    fn test_apply_rechecks_that_the_base_leg_is_still_terminal() {
+        let env = setup();
+        let (asset, _) = setup_scaled(env, 1_000_000_000_000);
+        let underlying = env.oracle.scaled_config(asset).base_asset;
+        let (usdc, _) = setup_usd_asset(env, 6, 100_000_000);
+
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env
+            .oracle
+            .propose_scaled_route(
+                asset, scaled_config(underlying, asset, 2_000_000_000_000, 3 * SCALE.try_into().unwrap()),
+            );
+        let feed = deploy_feed(8, 100_000_000);
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env.oracle.propose_chainlink_route(underlying, chainlink_config(feed.contract_address, 3600, usdc));
+
+        start_cheat_block_timestamp_global(START_TIME + TIMELOCK);
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env.oracle.apply_route_change(underlying);
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env.oracle.apply_route_change(asset);
+    }
+
     #[test]
     fn test_scaled_route_change_re_anchors_on_application() {
         let env = setup();
@@ -1500,7 +1764,7 @@ mod TestOracleV2 {
     fn test_pragma_response_decimals_out_of_range_is_invalid_not_reverting() {
         // the one exponent no configuration-time check can bound: it arrives with the response
         start_cheat_block_timestamp_global(START_TIME);
-        let pragma = deploy_contract("MockWideDecimalsPragma");
+        let pragma = deploy_with_args("MockWideDecimalsPragma", array![100]);
         let address = deploy_with_args(
             "OracleV2", array![owner().into(), manager().into(), pragma.into(), TIMELOCK.into()],
         );
@@ -1624,24 +1888,68 @@ mod TestOracleV2 {
         assert!(env.oracle.chainlink_config(asset).feed.is_non_zero(), "the config must survive deactivation");
     }
 
-    /// A deactivated asset has no live route, so reactivating it is a listing again. The route it
-    /// comes back with is instant, exactly as a first listing is — deactivation is a deliberate
-    /// freeze, not a quarantine.
-    #[test]
-    fn test_deactivated_asset_can_be_reactivated() {
-        let env = setup();
-        let (asset, _) = setup_usd_asset(env, 18, 100_000_000);
-
+    fn deactivate(env: Env, asset: ContractAddress, at: u64) {
         cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
         env.oracle.propose_none_route(asset);
-        start_cheat_block_timestamp_global(START_TIME + TIMELOCK);
+        start_cheat_block_timestamp_global(at + TIMELOCK);
         cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
         env.oracle.apply_route_change(asset);
         assert!(!env.price_oracle.price(asset).is_valid, "asset not deactivated");
+    }
+
+    /// A deactivated asset comes back through the timelock, so the route it returns with is public
+    /// for the whole delay, like any other change to a listed asset.
+    #[test]
+    fn test_deactivated_asset_is_reactivated_through_the_timelock() {
+        let env = setup();
+        let (asset, _) = setup_usd_asset(env, 18, 100_000_000);
+        deactivate(env, asset, START_TIME);
+
+        let feed = deploy_feed(8, 200_000_000);
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env.oracle.propose_chainlink_route(asset, chainlink_config(feed.contract_address, 3600, Zero::zero()));
+        let (is_pending, kind, eta) = env.oracle.pending_route_change(asset);
+        assert!(is_pending && kind == PriceRouteKind::Chainlink, "reactivation not staged");
+        assert!(eta == START_TIME + 2 * TIMELOCK, "reactivation must wait a full timelock");
+        assert!(!env.price_oracle.price(asset).is_valid, "the asset must stay inactive until the ETA");
+
+        start_cheat_block_timestamp_global(eta);
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env.oracle.apply_route_change(asset);
+        assert!(env.price_oracle.price(asset).value == 2 * SCALE, "asset not reactivated");
+    }
+
+    /// Relisting a deactivated asset would let `apply` of a `None` route and an `add_*` share one
+    /// multicall: a live asset's route swapped for a config nobody saw during the timelock.
+    #[test]
+    #[should_panic(expected: "asset-previously-listed")]
+    fn test_deactivated_asset_cannot_be_relisted_instantly() {
+        let env = setup();
+        let (asset, _) = setup_usd_asset(env, 18, 100_000_000);
+        deactivate(env, asset, START_TIME);
 
         let feed = deploy_feed(8, 200_000_000);
         add_chainlink(env, asset, chainlink_config(feed.contract_address, 3600, Zero::zero()));
-        assert!(env.price_oracle.price(asset).value == 2 * SCALE, "asset not reactivated");
+    }
+
+    #[test]
+    #[should_panic(expected: "asset-previously-listed")]
+    fn test_deactivated_asset_cannot_be_relisted_under_another_kind() {
+        let env = setup();
+        let (asset, _) = setup_usd_asset(env, 18, 100_000_000);
+        deactivate(env, asset, START_TIME);
+        env.pragma.set_price(PRAGMA_KEY, 2 * SCALE.try_into().unwrap());
+        add_pragma(env, asset, pragma_config_with(3600, 1));
+    }
+
+    #[test]
+    #[should_panic(expected: "route-not-set")]
+    fn test_a_never_listed_asset_cannot_be_proposed() {
+        let env = setup();
+        let asset = deploy_asset_with_decimals(alice(), 18).contract_address;
+        let feed = deploy_feed(8, 200_000_000);
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env.oracle.propose_chainlink_route(asset, chainlink_config(feed.contract_address, 3600, Zero::zero()));
     }
 
     #[test]
@@ -2102,6 +2410,7 @@ mod TestOracleV2 {
             max_growth_per_second: 2_000_000_000_000,
             min_rate_ratio: 990_000_000_000_000_000,
             max_rate: 3 * SCALE.try_into().unwrap(),
+            anchor_headroom: 0,
         };
         spy
             .assert_emitted(

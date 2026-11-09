@@ -19,6 +19,16 @@ pub const MAX_JUMP_HOLD: u64 = 86400;
 /// A feed faster than `jump_hold / 48` is compared over its last 48 rounds rather than the full hold.
 pub const MAX_JUMP_LOOKBACK: u32 = 48;
 
+/// [SCALE] largest `anchor_headroom` a Scaled route may set (10%). The headroom is meant to absorb one
+/// discrete yield credit of a wrapper, which is a few basis points; anything near this bound would
+/// let the cone accept a genuine discontinuity and could only be a configuration mistake.
+pub const MAX_ANCHOR_HEADROOM: u128 = 100_000_000_000_000_000;
+
+/// How long after its ETA a proposed route change can still be applied. Past it the proposal expires
+/// and has to be proposed again: the timelock is a notice period, and a proposal left pending for
+/// months would otherwise be applicable at any moment without a fresh one.
+pub const ROUTE_CHANGE_GRACE: u64 = 7 * 86400;
+
 #[derive(PartialEq, Copy, Drop, Serde, Default, starknet::Store)]
 pub enum PriceRouteKind {
     /// unconfigured
@@ -67,6 +77,12 @@ pub struct ScaledConfig {
     pub min_rate_ratio: u128,
     /// [SCALE] absolute ceiling
     pub max_rate: u128,
+    /// [SCALE] headroom the ceiling keeps above the anchor from the moment it is taken. A wrapper's rate
+    /// does not grow continuously: yield is credited in discrete steps (a rewards claim, a NAV report),
+    /// and a step landing shortly after an anchor would otherwise sit above a ceiling that has had no
+    /// time to grow, invalidating the asset until the slope catches up. Sized to cover the largest
+    /// expected single credit; <= MAX_ANCHOR_HEADROOM
+    pub anchor_headroom: u128,
 }
 
 /// Per-asset thresholds of the price guard (Oracle_Redesign.md §6.7). The guard never touches
@@ -132,6 +148,8 @@ pub trait IOracleV2<TContractState> {
     fn reference_deviation(self: @TContractState, asset: ContractAddress) -> (u256, bool);
     fn guard_config(self: @TContractState, asset: ContractAddress) -> GuardConfig;
 
+    /// manager only and immediate: lists an asset that has never been listed. A deactivated asset
+    /// cannot be listed again; it is reactivated with a timelocked `propose_*` route change
     fn add_chainlink_asset(ref self: TContractState, asset: ContractAddress, config: ChainlinkConfig);
     fn add_scaled_asset(ref self: TContractState, asset: ContractAddress, config: ScaledConfig);
     fn add_pragma_asset(ref self: TContractState, asset: ContractAddress, config: OracleConfig);
@@ -140,8 +158,10 @@ pub trait IOracleV2<TContractState> {
     fn propose_scaled_route(ref self: TContractState, asset: ContractAddress, config: ScaledConfig);
     fn propose_pragma_route(ref self: TContractState, asset: ContractAddress, config: OracleConfig);
     /// deactivates `asset`: its price becomes `{ value: 0, is_valid: false }` once applied, while
-    /// its typed config stays in place
+    /// its typed config stays in place. Reactivating it is a timelocked `propose_*` route change
     fn propose_none_route(ref self: TContractState, asset: ContractAddress);
+    /// applies the pending change once its ETA has passed and before `ROUTE_CHANGE_GRACE` after it;
+    /// a composite route's quote or base leg is checked again at this point
     fn apply_route_change(ref self: TContractState, asset: ContractAddress);
     fn cancel_route_change(ref self: TContractState, asset: ContractAddress);
 
@@ -151,7 +171,8 @@ pub trait IOracleV2<TContractState> {
 
     /// manager only and immediate, as it never reaches `price()`: sets the reference config of
     /// `asset`, or clears it when `pragma_key` is zero (which also switches the guard's deviation
-    /// check off for `asset`)
+    /// check off for `asset`). A set reference needs a non-zero `timeout` and `number_of_sources`,
+    /// so that it can go stale or dark and pass the guard rather than hold it
     fn set_reference_pragma_config(ref self: TContractState, asset: ContractAddress, config: OracleConfig);
     /// manager only and immediate, as it never reaches `price()`: sets the guard thresholds of `asset`
     fn set_guard_config(ref self: TContractState, asset: ContractAddress, config: GuardConfig);
@@ -171,7 +192,8 @@ pub trait IOracleV2<TContractState> {
 
 #[starknet::contract]
 pub mod OracleV2 {
-    use core::num::traits::Zero;
+    use core::integer::u512_safe_div_rem_by_u256;
+    use core::num::traits::{WideMul, Zero};
     use openzeppelin::access::ownable::OwnableComponent;
     use openzeppelin::access::ownable::OwnableComponent::InternalImpl;
     use openzeppelin::utils::math::{Rounding, u256_mul_div};
@@ -187,7 +209,8 @@ pub mod OracleV2 {
     use vesu::oracle::{IOracle, OracleConfig, assert_oracle_config};
     use vesu::oracle_v2::{
         ChainlinkConfig, GuardConfig, IOracleV2, IOracleV2Dispatcher, IOracleV2DispatcherTrait, IPriceGuard,
-        MAX_DECIMALS, MAX_JUMP_HOLD, MAX_JUMP_LOOKBACK, PriceCheck, PriceRouteKind, ScaledConfig,
+        MAX_ANCHOR_HEADROOM, MAX_DECIMALS, MAX_JUMP_HOLD, MAX_JUMP_LOOKBACK, PriceCheck, PriceRouteKind,
+        ROUTE_CHANGE_GRACE, ScaledConfig,
     };
     use vesu::pool::{IEICDispatcherTrait, IEICLibraryDispatcher};
     use vesu::units::SCALE;
@@ -199,9 +222,13 @@ pub mod OracleV2 {
     #[storage]
     struct Storage {
         // asset -> route kind; the dispatcher for every price read. `None` is both "never configured"
-        // and "deactivated": the typed config of a deactivated asset stays in its map, so reactivating
-        // it is a route change rather than a fresh listing.
+        // and "deactivated"; `listed` tells them apart.
         routes: Map<ContractAddress, PriceRouteKind>,
+        // asset -> whether it has ever had a route. `add_*` lists only never-listed assets; a
+        // deactivated asset comes back through `propose_*` / `apply` like any other route change, so
+        // its new route is public for the whole timelock. Without it, `apply` of a `None` route and an
+        // `add_*` in one multicall would swap a live asset's route with no notice of the new config.
+        listed: Map<ContractAddress, bool>,
         chainlink_configs: Map<ContractAddress, ChainlinkConfig>,
         scaled_configs: Map<ContractAddress, ScaledConfig>,
         pragma_configs: Map<ContractAddress, OracleConfig>,
@@ -385,6 +412,7 @@ pub mod OracleV2 {
             max_growth_per_second: 0,
             min_rate_ratio: 0,
             max_rate: 0,
+            anchor_headroom: 0,
         }
     }
 
@@ -406,6 +434,16 @@ pub mod OracleV2 {
             Result::Ok(response) => Option::Some(response),
             Result::Err(_) => Option::None,
         }
+    }
+
+    /// `x * y / denominator` rounded down, or `None` when the quotient does not fit a u256 (or the
+    /// denominator is zero). `u256_mul_div` panics in that case, and on the price path both factors
+    /// come from a source: a feed or a wrapper answering an absurd value must degrade the price to
+    /// invalid, not revert every pool interaction that reads it.
+    fn checked_mul_div(x: u256, y: u256, denominator: u256) -> Option<u256> {
+        let denominator: NonZero<u256> = denominator.try_into()?;
+        let (quotient, _) = u512_safe_div_rem_by_u256(x.wide_mul(y), denominator);
+        quotient.try_into()
     }
 
     #[generate_trait]
@@ -460,12 +498,18 @@ pub mod OracleV2 {
                 Option::None => { return (0, false); },
             };
 
-            let rate = u256_mul_div(assets, SCALE, pow_10(config.underlying_decimals.into()), Rounding::Floor);
+            // the wrapper's answer is unbounded: a rate that does not fit cannot be in the cone either
+            let rate = match checked_mul_div(assets, SCALE, pow_10(config.underlying_decimals.into())) {
+                Option::Some(rate) => rate,
+                Option::None => { return (0, false); },
+            };
             (rate, self.rate_in_bounds(config, rate))
         }
 
         /// Bounds the conversion rate against the stored anchor. Evaluated arithmetically so that
         /// `price` remains a view: the anchor is only ever written by `reanchor`.
+        /// The ceiling starts `anchor_headroom` above the anchor and grows by `max_growth_per_second`
+        /// from there, so that a discrete yield credit right after the anchor stays inside the cone.
         fn rate_in_bounds(self: @ContractState, config: ScaledConfig, rate: u256) -> bool {
             if rate == 0 {
                 return false;
@@ -477,7 +521,9 @@ pub mod OracleV2 {
                 0
             };
 
-            let mut upper = config.ref_rate.into() + config.max_growth_per_second.into() * elapsed;
+            let mut upper = config.ref_rate.into()
+                + config.anchor_headroom.into()
+                + config.max_growth_per_second.into() * elapsed;
             let max_rate: u256 = config.max_rate.into();
             if upper > max_rate {
                 upper = max_rate;
@@ -531,9 +577,11 @@ pub mod OracleV2 {
             } else {
                 block_timestamp - response.last_updated_timestamp
             };
+            // the normalised value, not the raw answer: a raw 1 at 30 decimals floors to 0, and a zero
+            // price must never be valid (a debt priced at zero borrows against nothing)
             let is_valid = (timeout == 0 || time_delta <= timeout)
                 && (number_of_sources <= response.num_sources_aggregated)
-                && (response.price.into() != 0);
+                && price != 0;
 
             AssetPrice { value: price, is_valid }
         }
@@ -544,7 +592,11 @@ pub mod OracleV2 {
             self: @ContractState, ratio: u256, ratio_is_valid: bool, quote_asset: ContractAddress,
         ) -> AssetPrice {
             let quote = self.resolve(quote_asset, true);
-            let value = u256_mul_div(ratio, quote.value, SCALE, Rounding::Floor);
+            // both factors are source values; a product that does not fit has nothing to surface
+            let value = match checked_mul_div(ratio, quote.value, SCALE) {
+                Option::Some(value) => value,
+                Option::None => { return invalid(); },
+            };
             AssetPrice { value, is_valid: ratio_is_valid && quote.is_valid && value != 0 }
         }
 
@@ -732,6 +784,7 @@ pub mod OracleV2 {
             // Zero is the struct's natural unset value and would pin the ceiling at `ref_rate`, so
             // the first wei of yield accrual would invalidate the route permanently.
             assert!(config.max_growth_per_second != 0, "invalid-zero-max-growth");
+            assert!(config.anchor_headroom <= MAX_ANCHOR_HEADROOM, "invalid-anchor-headroom");
 
             let shares: u256 = pow_10(share_decimals.into());
             let assets = wrapper.convert_to_assets(shares);
@@ -746,6 +799,7 @@ pub mod OracleV2 {
         }
 
         fn set_route(ref self: ContractState, asset: ContractAddress, kind: PriceRouteKind) {
+            self.listed.write(asset, true);
             self.routes.write(asset, kind);
             self.emit(SetRoute { asset, kind });
         }
@@ -762,12 +816,13 @@ pub mod OracleV2 {
         fn assert_unrouted(self: @ContractState, asset: ContractAddress) {
             assert!(asset.is_non_zero(), "invalid-zero-asset");
             assert!(self.routes.read(asset) == PriceRouteKind::None, "route-already-set");
+            assert!(!self.listed.read(asset), "asset-previously-listed");
         }
 
-        /// Registers a pending route change. Any change to an asset with a live route passes through
-        /// the timelock; listing a new asset does not.
+        /// Registers a pending route change. Any change to a listed asset, live or deactivated, passes
+        /// through the timelock; only the first listing of an asset does not.
         fn propose(ref self: ContractState, asset: ContractAddress, kind: PriceRouteKind) {
-            assert!(self.routes.read(asset) != PriceRouteKind::None, "route-not-set");
+            assert!(self.listed.read(asset), "route-not-set");
             let eta = get_block_timestamp() + self.route_timelock.read();
             self.pending_active.write(asset, true);
             self.pending_kinds.write(asset, kind);
@@ -959,8 +1014,9 @@ pub mod OracleV2 {
             self.guard_configs.read(asset)
         }
 
-        /// Lists a new asset. Only valid while the asset has no route, so listing can never
-        /// affect an existing market; every later change goes through `propose_*` / `apply`.
+        /// Lists a new asset. Only valid for an asset that has never been listed, so listing can never
+        /// affect an existing market; every later change, reactivating a deactivated asset included,
+        /// goes through `propose_*` / `apply`.
         fn add_chainlink_asset(ref self: ContractState, asset: ContractAddress, config: ChainlinkConfig) {
             self.assert_manager();
             self.assert_unrouted(asset);
@@ -1025,22 +1081,31 @@ pub mod OracleV2 {
         /// remains the fast emergency path.
         fn propose_none_route(ref self: ContractState, asset: ContractAddress) {
             self.assert_manager();
+            assert!(self.routes.read(asset) != PriceRouteKind::None, "route-not-set");
             self.propose(asset, PriceRouteKind::None);
         }
 
-        /// Applies a route change once its timelock has elapsed.
+        /// Applies a route change once its timelock has elapsed and before it expires. The quote or
+        /// base leg of a composite config was terminal when the change was proposed; it is checked
+        /// again here, since the leg's own route may have changed in between, so that a change that can
+        /// only price invalid fails loudly instead of landing.
         fn apply_route_change(ref self: ContractState, asset: ContractAddress) {
             self.assert_manager();
             assert!(self.pending_active.read(asset), "no-pending-route-change");
             let kind = self.pending_kinds.read(asset);
             let eta = self.pending_etas.read(asset);
-            assert!(get_block_timestamp() >= eta, "route-change-timelocked");
+            let now = get_block_timestamp();
+            assert!(now >= eta, "route-change-timelocked");
+            assert!(now <= eta + ROUTE_CHANGE_GRACE, "route-change-expired");
 
             match kind {
                 // a delisting stages no config
                 PriceRouteKind::None => {},
                 PriceRouteKind::Chainlink => {
                     let config = self.pending_chainlink_configs.read(asset);
+                    if config.quote_asset.is_non_zero() {
+                        self.assert_terminal_route(config.quote_asset);
+                    }
                     self.chainlink_configs.write(asset, config);
                     self.emit(SetChainlinkConfig { asset, pending: false, config });
                 },
@@ -1048,7 +1113,9 @@ pub mod OracleV2 {
                     // re-anchor on application: the anchor taken at proposal time is stale by the
                     // length of the timelock. `write_anchor` re-checks the anchor against the
                     // ceiling, which the staged config was only checked against at proposal time.
-                    let config = self.write_anchor(asset, self.pending_scaled_configs.read(asset));
+                    let staged = self.pending_scaled_configs.read(asset);
+                    self.assert_terminal_route(staged.base_asset);
+                    let config = self.write_anchor(asset, staged);
                     self.emit(SetScaledConfig { asset, pending: false, config });
                 },
                 PriceRouteKind::Pragma => {
@@ -1105,6 +1172,11 @@ pub mod OracleV2 {
             let config = if config.pragma_key.is_zero() {
                 zero_pragma_config()
             } else {
+                // the guard passes a *stale* reference only if the reference can go stale: without a
+                // timeout (or a source floor) a reference whose publishers stopped keeps measuring, and
+                // holds guarded actions for as long as the routed price drifts from the frozen value
+                assert!(config.timeout != 0, "reference-timeout-must-be-set");
+                assert!(config.number_of_sources != 0, "reference-sources-must-be-set");
                 self.validated_pragma_config(config)
             };
             self.reference_pragma_configs.write(asset, config);

@@ -46,6 +46,7 @@ mod TestOracleV2Fork {
     const MAX_GROWTH_PER_SECOND: u128 = 10_000_000_000;
     const MAX_RATE: u128 = 2_000_000_000_000_000_000;
     const MIN_RATE_RATIO: u128 = 990_000_000_000_000_000;
+    const ANCHOR_HEADROOM: u128 = 1_000_000_000_000_000;
 
     // --- §4.1 feeds ---------------------------------------------------------------------------
     fn btc_usd_feed() -> ContractAddress {
@@ -288,6 +289,7 @@ mod TestOracleV2Fork {
             max_growth_per_second: MAX_GROWTH_PER_SECOND,
             min_rate_ratio: MIN_RATE_RATIO,
             max_rate: MAX_RATE,
+            anchor_headroom: ANCHOR_HEADROOM,
         }
     }
 
