@@ -120,7 +120,9 @@ pub struct PriceCheck {
     pub has_reference: bool,
     /// [SCALE] largest move found across the checked Chainlink legs within their holds
     pub jump: u256,
-    /// whether at least one Chainlink leg was checked and every checked leg had a readable history
+    /// whether at least one Chainlink leg was checked and every checked leg had a readable history.
+    /// Also false while a checked leg is held at the start of a new feed phase: `confirmed` is then
+    /// false because the move across the phase change cannot be measured, not because one was found
     pub has_history: bool,
 }
 
@@ -684,14 +686,26 @@ pub mod OracleV2 {
         /// move holds for `jump_hold` from when it happened, however often the feed updates after it.
         /// Comparing with the previous round only would release the hold at the very next update of a
         /// price that is still wrong. At most `MAX_JUMP_LOOKBACK` past rounds are read.
+        ///
+        /// A feed's round ids are `phase * 2^128 + aggregator round`: the phase advances when the feed
+        /// switches aggregator, and each aggregator numbers its rounds from 1. The walk cannot leave a
+        /// phase, because the feed does not expose where the previous one ended. If it arrives at the
+        /// first round of a phase later than the first while still inside the window, the answers that
+        /// stood before the switch are out of reach and a move across it would go unseen, so that is
+        /// reported and the caller holds instead of passing. The hold is bounded: it ends `jump_hold`
+        /// after that first round was published, since from then on the walk stops at a round at or
+        /// before the window start (or the latest round itself is that old). An aggregator that was
+        /// already publishing for longer than `jump_hold` when the feed switched to it causes no hold.
         /// # Returns
         /// * `jump` - [SCALE] the largest move, relative to the earlier answer
         /// * `has_history` - false if the latest round, or the round before it while inside the window,
         ///   could not be read; the check then has nothing to compare and passes
-        fn feed_jump(self: @ContractState, feed: ContractAddress, jump_hold: u64) -> (u256, bool) {
+        /// * `at_phase_start` - the walk stopped at the first round of a phase later than the first
+        ///   before covering the hold window
+        fn feed_jump(self: @ContractState, feed: ContractAddress, jump_hold: u64) -> (u256, bool, bool) {
             let latest = match self.read_round(feed, Option::None) {
                 Option::Some(round) => round,
-                Option::None => { return (0, false); },
+                Option::None => { return (0, false, false); },
             };
             let block_timestamp = get_block_timestamp();
             let window_start = if block_timestamp > jump_hold {
@@ -701,15 +715,24 @@ pub mod OracleV2 {
             };
             // the latest answer has stood for the whole hold: nothing within it can have moved
             if latest.updated_at <= window_start {
-                return (0, true);
+                return (0, true, false);
             }
 
             let latest_answer: u256 = latest.answer.into();
             let mut jump: u256 = 0;
             let mut has_history = false;
+            let mut at_phase_start = false;
             let mut round_id = latest.round_id;
             let mut lookback: u32 = 0;
             while lookback != MAX_JUMP_LOOKBACK {
+                // phase in the high 128 bits, aggregator round (from 1) in the low ones
+                let id: u256 = round_id.into();
+                if id.low <= 1 {
+                    // nothing earlier in this phase. Past phase 1 an earlier aggregator's answers exist
+                    // but cannot be read, and every round walked so far is inside the window
+                    at_phase_start = id.high > 1;
+                    break;
+                }
                 round_id = round_id - 1;
                 let round = match self.read_round(feed, Option::Some(round_id)) {
                     Option::Some(round) => round,
@@ -731,23 +754,28 @@ pub mod OracleV2 {
                 }
                 lookback += 1;
             }
-            (jump, has_history)
+            (jump, has_history, at_phase_start)
         }
 
         /// The jump check for one leg: the Chainlink feed of `leg`'s own route under `leg`'s guard
         /// config. Only USD quoted (terminal) and composite Chainlink routes have a feed to check.
         /// # Returns
-        /// * `passes` - false if the leg moved more than its `max_jump` within its `jump_hold`
+        /// * `passes` - false if the leg moved more than its `max_jump` within its `jump_hold`, or if
+        ///   its feed started a new phase within `jump_hold` and the walk reached that phase's first
+        ///   round: the move across the phase change cannot be measured, so the leg holds until
+        ///   `jump_hold` after that round
         /// * `jump` - [SCALE] the largest move found
-        /// * `has_history` - whether the leg's history was readable
+        /// * `has_history` - whether the leg's history was readable; false for a leg held at a phase
+        ///   start, whatever the rounds of the new phase show
         /// * `checked` - false if the leg has no Chainlink route or its jump check is off
         fn leg_jump(self: @ContractState, leg: ContractAddress) -> (bool, u256, bool, bool) {
             let config = self.guard_configs.read(leg);
             if config.max_jump == 0 || self.routes.read(leg) != PriceRouteKind::Chainlink {
                 return (true, 0, false, false);
             }
-            let (jump, has_history) = self.feed_jump(self.chainlink_configs.read(leg).feed, config.jump_hold);
-            (jump <= config.max_jump.into(), jump, has_history, true)
+            let (jump, has_history, at_phase_start) = self
+                .feed_jump(self.chainlink_configs.read(leg).feed, config.jump_hold);
+            (!at_phase_start && jump <= config.max_jump.into(), jump, has_history && !at_phase_start, true)
         }
 
         fn assert_manager(self: @ContractState) {

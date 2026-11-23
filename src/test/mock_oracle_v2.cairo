@@ -13,6 +13,10 @@ pub trait IMockChainlinkFeed<TContractState> {
     /// Archives the current latest round and starts a new one, as a feed update does. Round ids are
     /// sequential, as on the Starknet proxies, so the archived round stays readable at `id - 1`.
     fn push_round(ref self: TContractState, answer: u128, updated_at: u64);
+    /// Archives the current latest round and starts the next phase at its first round, as a feed
+    /// switching aggregator does: the latest id becomes `(phase + 1) * 2^128 + 1`. Earlier rounds stay
+    /// readable under their own ids; round 0 of the new phase was never pushed and reverts.
+    fn start_phase(ref self: TContractState, answer: u128, updated_at: u64);
 }
 
 /// Chainlink aggregator stand-in. `set_should_panic` turns every read into a revert, which is how
@@ -105,6 +109,18 @@ mod MockChainlinkFeed {
             self.past_answers.write(latest.round_id, latest.answer);
             self.past_updated_ats.write(latest.round_id, latest.updated_at);
             self.latest_id.write(latest.round_id + 1);
+            self.answer.write(answer);
+            self.updated_at.write(updated_at);
+            self.updated_at_set.write(true);
+        }
+
+        fn start_phase(ref self: ContractState, answer: u128, updated_at: u64) {
+            let latest = self.latest();
+            self.past_answers.write(latest.round_id, latest.answer);
+            self.past_updated_ats.write(latest.round_id, latest.updated_at);
+            let id: u256 = latest.round_id.into();
+            let first_round = u256 { low: 1, high: id.high + 1 };
+            self.latest_id.write(first_round.try_into().unwrap());
             self.answer.write(answer);
             self.updated_at.write(updated_at);
             self.updated_at_set.write(true);

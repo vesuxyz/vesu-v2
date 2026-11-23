@@ -542,6 +542,164 @@ mod TestPriceGuard {
         assert!(!env.guard.price_check(other).confirmed, "a move within the lookback must hold");
     }
 
+    /// A feed that switches aggregator starts a new phase, and the answers of the previous phase cannot
+    /// be reached from the new one. A 30% move across the switch is therefore not measured; the check
+    /// must hold rather than pass, and say that it has no history.
+    #[test]
+    fn test_a_new_phase_inside_the_hold_holds() {
+        let env = setup();
+        let (asset, feed) = usd_asset(env, 100 * ONE);
+        set_guard(env, asset, 0, pct(10));
+        // phase 1 has stood at 100 since well before the window; phase 2 opens at 130
+        feed.start_phase(100 * ONE, START_TIME - 900);
+        assert!(env.guard.price_check(asset).confirmed, "fixture: nothing has moved");
+        feed.start_phase(130 * ONE, START_TIME);
+
+        let check = env.guard.price_check(asset);
+        assert!(!check.confirmed, "a new phase inside the hold must hold");
+        assert!(!check.has_history && check.jump == 0, "nothing of the previous phase can be measured");
+        // the price itself is untouched
+        assert!(env.price_oracle.price(asset).is_valid, "the guard must not invalidate the price");
+    }
+
+    /// The hold at a phase start is bounded: it ends `jump_hold` after the new phase's first round.
+    #[test]
+    fn test_a_new_phase_is_released_after_the_hold() {
+        let env = setup();
+        let (asset, feed) = usd_asset(env, 100 * ONE);
+        set_guard(env, asset, 0, pct(10));
+        feed.start_phase(100 * ONE, START_TIME - 900);
+        feed.start_phase(130 * ONE, START_TIME);
+
+        start_cheat_block_timestamp_global(START_TIME + HOLD - 1);
+        assert!(!env.guard.price_check(asset).confirmed, "the hold must last its full length");
+
+        start_cheat_block_timestamp_global(START_TIME + HOLD);
+        let check = env.guard.price_check(asset);
+        assert!(check.confirmed, "a first round that has stood for the hold must pass");
+        assert!(check.has_history && check.jump == 0, "a price that has stood has not moved within the hold");
+    }
+
+    /// Further rounds of the new phase do not release the hold: the walk still arrives at the phase's
+    /// first round inside the window. It ends once that round is at or before the window start.
+    #[test]
+    fn test_later_rounds_of_a_new_phase_do_not_release_the_hold() {
+        let env = setup();
+        let (asset, feed) = usd_asset(env, 100 * ONE);
+        set_guard(env, asset, 0, pct(10));
+        feed.start_phase(100 * ONE, START_TIME - 900);
+        feed.start_phase(130 * ONE, START_TIME);
+        feed.push_round(130 * ONE, START_TIME + 140);
+        feed.push_round(131 * ONE, START_TIME + 280);
+
+        start_cheat_block_timestamp_global(START_TIME + 300);
+        let check = env.guard.price_check(asset);
+        assert!(!check.confirmed && !check.has_history, "later rounds must not release the hold");
+
+        start_cheat_block_timestamp_global(START_TIME + HOLD - 1);
+        assert!(!env.guard.price_check(asset).confirmed, "the hold must last until the first round leaves");
+
+        // the first round is now the round at the window start: the walk ends there, inside the phase
+        start_cheat_block_timestamp_global(START_TIME + HOLD);
+        let check = env.guard.price_check(asset);
+        assert!(check.confirmed && check.has_history, "the hold must end one hold after the first round");
+    }
+
+    /// An aggregator that was already publishing before the feed switched to it brings its own
+    /// history: the walk ends at a round at or before the window start and never reaches the phase
+    /// start, so there is no hold, and its rounds are checked like any others.
+    #[test]
+    fn test_a_new_phase_with_its_own_history_is_checked_as_usual() {
+        let env = setup();
+        let (asset, feed) = usd_asset(env, 100 * ONE);
+        set_guard(env, asset, 0, pct(10));
+        feed.start_phase(100 * ONE, START_TIME - 900);
+        // phase 2: the first round predates the window, the later ones are inside it
+        feed.start_phase(130 * ONE, START_TIME - 700);
+        feed.push_round(132 * ONE, START_TIME - 200);
+        feed.push_round(135 * ONE, START_TIME);
+
+        let check = env.guard.price_check(asset);
+        assert!(check.confirmed && check.has_history, "a phase with its own history must pass");
+        assert!(check.jump != 0 && check.jump < 4 * PERCENT, "the largest move is 130 to 135");
+
+        // a move past the bound among those rounds is an ordinary jump
+        feed.push_round(100 * ONE, START_TIME + 10);
+        start_cheat_block_timestamp_global(START_TIME + 10);
+        let check = env.guard.price_check(asset);
+        assert!(!check.confirmed, "a move past the bound must hold");
+        // the largest move is against the 135 round, relative to it
+        assert!(check.has_history && check.jump == 35 * SCALE / 135, "jump not measured against the earlier rounds");
+    }
+
+    /// The first round of a feed's first phase has nothing before it anywhere, so it passes as a feed
+    /// without history does.
+    #[test]
+    fn test_the_first_round_of_the_first_phase_passes() {
+        let env = setup();
+        let (asset, feed) = usd_asset(env, 100 * ONE);
+        set_guard(env, asset, 0, pct(10));
+        // the mock's ids start without a phase; one phase start gives id 2^128 + 1
+        feed.start_phase(130 * ONE, START_TIME);
+        let first_round: felt252 = 0x100000000000000000000000000000001;
+        assert!(feed.latest_round_data().round_id == first_round, "fixture: not the first round of phase 1");
+
+        let check = env.guard.price_check(asset);
+        assert!(check.confirmed && !check.has_history, "a brand-new feed must pass");
+    }
+
+    /// A composite route holds when its quote leg is at a phase start, as it does on a quote leg jump.
+    #[test]
+    fn test_a_new_phase_on_the_quote_leg_holds_the_composite() {
+        let env = setup();
+        let (eth, eth_feed) = usd_asset(env, 3000 * ONE);
+        set_guard(env, eth, 0, pct(10));
+        eth_feed.start_phase(3000 * ONE, START_TIME - 900);
+        let wsteth = deploy_asset_with_decimals(alice(), 18).contract_address;
+        let ratio = deploy_feed(120_000_000); // 1.2 ETH
+        ratio.set_updated_at(START_TIME - 1000);
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env
+            .oracle
+            .add_chainlink_asset(
+                wsteth,
+                ChainlinkConfig {
+                    feed: ratio.contract_address, feed_decimals: 0, max_staleness: 3600, quote_asset: eth,
+                },
+            );
+        set_guard(env, wsteth, 0, pct(5));
+        let check = env.guard.price_check(wsteth);
+        assert!(check.confirmed && check.has_history, "fixture: nothing has moved");
+
+        eth_feed.start_phase(3900 * ONE, START_TIME);
+        let check = env.guard.price_check(wsteth);
+        assert!(!check.confirmed, "a new ETH phase must hold wstETH too");
+        // the ratio leg has a history, the ETH leg does not
+        assert!(!check.has_history, "one leg without history must show");
+
+        start_cheat_block_timestamp_global(START_TIME + HOLD);
+        assert!(env.guard.price_check(wsteth).confirmed, "the hold must end one hold after the first round");
+    }
+
+    /// With its jump check off an asset's feed is not read at all, so a phase start holds nothing.
+    #[test]
+    fn test_a_new_phase_does_not_hold_with_the_jump_check_off() {
+        let env = setup();
+        let (asset, feed) = usd_asset(env, 100 * ONE);
+        feed.start_phase(100 * ONE, START_TIME - 900);
+        feed.start_phase(130 * ONE, START_TIME);
+        let check = env.guard.price_check(asset);
+        assert!(check.confirmed && !check.has_history, "an unconfigured asset must pass");
+
+        // the deviation check alone does not switch the jump check on
+        set_guard(env, asset, pct(5), 0);
+        let check = env.guard.price_check(asset);
+        assert!(check.confirmed && !check.has_history, "a jump check that is off must not hold");
+
+        set_guard(env, asset, 0, pct(10));
+        assert!(!env.guard.price_check(asset).confirmed, "fixture: with the check on, the phase start holds");
+    }
+
     /// A composite Chainlink route is checked on its quote leg too, under the quote asset's own config.
     #[test]
     fn test_a_jump_on_the_quote_leg_holds_the_composite() {
