@@ -449,11 +449,12 @@ mod TestOracleV2 {
         assert!(price.value == 0, "a zero quote leg must not report a value");
     }
 
-    /// A quote asset that is deactivated (§7) prices `{ 0, false }`, so every composite standing on it
-    /// must go invalid rather than read through to a zero. Covered for both composite kinds at once,
-    /// since they share `compose`.
+    /// A deactivated quote asset prices `{ 0, false }`, and every composite standing on it would go
+    /// invalid with it. The router therefore refuses to apply the deactivation while a live composite
+    /// stands on the asset (§7). Covered for both composite kinds at once: each counts as a dependent.
     #[test]
-    fn test_deactivating_a_quote_asset_invalidates_every_composite_on_it() {
+    #[should_panic(expected: "asset-has-dependents")]
+    fn test_deactivating_a_quote_asset_is_refused_while_composites_stand_on_it() {
         let env = setup();
         let (base, _) = setup_usd_asset(env, 18, 200_000_000);
 
@@ -472,19 +473,495 @@ mod TestOracleV2 {
         for asset in array![scaled_asset, chainlink_asset] {
             assert!(env.price_oracle.price(asset).is_valid, "every composite must start out valid");
         }
+        assert!(env.oracle.dependents(base) == 2, "both composites must count as dependents");
 
+        // proposing is not refused, only applying is
         cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
         env.oracle.propose_none_route(base);
         start_cheat_block_timestamp_global(START_TIME + TIMELOCK);
         cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
         env.oracle.apply_route_change(base);
-        assert!(!env.price_oracle.price(base).is_valid, "the quote asset is deactivated");
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Dependents of a leg (§7). `dependents(leg)` is the number of live composite routes standing on
+    // `leg`. While it is non-zero the leg must keep a terminal route, so `apply_route_change` refuses
+    // a deactivation or a composite route for it. The fixtures below call the composite `asset` and
+    // the asset it stands on `leg`.
+    // ------------------------------------------------------------------------------------------
+
+    fn pass_timelock() {
+        start_cheat_block_timestamp_global(get_block_timestamp() + TIMELOCK);
+    }
+
+    fn propose_none(env: Env, asset: ContractAddress) {
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env.oracle.propose_none_route(asset);
+    }
+
+    /// Proposes a Chainlink route on `feed`; terminal when `quote_asset` is zero.
+    fn propose_chainlink(env: Env, asset: ContractAddress, feed: ContractAddress, quote_asset: ContractAddress) {
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env.oracle.propose_chainlink_route(asset, chainlink_config(feed, 3600, quote_asset));
+    }
+
+    fn apply_change(env: Env, asset: ContractAddress) {
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env.oracle.apply_route_change(asset);
+    }
+
+    /// Applies the pending change of `asset` as the manager and requires the call to revert with
+    /// `asset-has-dependents`, for the sequences that go on after a refusal.
+    fn assert_apply_refused_for_dependents(env: Env, asset: ContractAddress) {
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        let result = starknet::syscalls::call_contract_syscall(
+            env.oracle.contract_address, selector!("apply_route_change"), array![asset.into()].span(),
+        );
+        match result {
+            Result::Ok(_) => panic!("the change must be refused while a composite stands on the asset"),
+            Result::Err(panic_data) => {
+                let mut expected = array![core::byte_array::BYTE_ARRAY_MAGIC];
+                let reason: ByteArray = "asset-has-dependents";
+                reason.serialize(ref expected);
+                let mut matches = panic_data.len() >= expected.len();
+                let mut i = 0;
+                while matches && i != expected.len() {
+                    matches = *panic_data.at(i) == *expected.at(i);
+                    i += 1;
+                }
+                assert!(matches, "refused for another reason than asset-has-dependents");
+            },
+        }
+    }
+
+    /// A composed Chainlink asset at 1.2 `leg`, listed over `leg`.
+    fn add_composite(env: Env, leg: ContractAddress) -> ContractAddress {
+        let asset = deploy_asset_with_decimals(alice(), 18).contract_address;
+        let ratio_feed = deploy_feed(8, 120_000_000);
+        add_chainlink(env, asset, chainlink_config(ratio_feed.contract_address, 3600, leg));
+        asset
+    }
+
+    /// A Scaled asset at 1.1 `leg`, listed over `leg`.
+    fn add_scaled_over(env: Env, leg: ContractAddress) -> ContractAddress {
+        let asset = deploy_wrapper(leg, 18, 1_100_000_000_000_000_000).contract_address;
+        add_scaled(env, asset, scaled_config(leg, asset, 1_000_000_000_000, 2 * SCALE.try_into().unwrap()));
+        asset
+    }
+
+    /// The state the manager API no longer reaches still has to fail closed: `resolve` is the
+    /// structural defence, for storage written around the API (an upgrade's initialiser, say). A leg
+    /// forced to `None` in storage prices `{ 0, false }`, and both composite kinds on it go invalid
+    /// rather than read through to a zero or to the bare ratio.
+    #[test]
+    fn test_a_leg_forced_to_none_in_storage_invalidates_every_composite_on_it() {
+        let env = setup();
+        let (leg, _) = setup_usd_asset(env, 18, 200_000_000);
+        let scaled_asset = add_scaled_over(env, leg);
+        let chainlink_asset = add_composite(env, leg);
+        for asset in array![scaled_asset, chainlink_asset] {
+            assert!(env.price_oracle.price(asset).is_valid, "every composite must start out valid");
+        }
+
+        // `None` is the zero value of the route kind
+        store(
+            env.oracle.contract_address,
+            map_entry_address(selector!("routes"), array![leg.into()].span()),
+            array![0].span(),
+        );
+        assert!(env.oracle.route_kind(leg) == PriceRouteKind::None, "fixture: the leg is deactivated");
+        assert!(!env.price_oracle.price(leg).is_valid, "the leg is deactivated");
 
         for asset in array![scaled_asset, chainlink_asset] {
             let price = env.price_oracle.price(asset);
-            assert!(!price.is_valid, "a composite over a deactivated quote asset must be invalid");
+            assert!(!price.is_valid, "a composite over a deactivated leg must be invalid");
             assert!(price.value == 0, "must not fall back to the bare ratio");
         }
+    }
+
+    /// The leg stays valid on its own after such a change, which is what makes it easy to miss: only
+    /// the composite on it would stop pricing, with its own config untouched.
+    #[test]
+    #[should_panic(expected: "asset-has-dependents")]
+    fn test_moving_a_leg_to_a_composite_route_is_refused_while_a_composite_stands_on_it() {
+        let env = setup();
+        let (leg, leg_feed) = setup_usd_asset(env, 18, 300_000_000_000);
+        let (usd_asset, _) = setup_usd_asset(env, 18, 100_000_000);
+        let asset = add_composite(env, leg);
+        assert!(env.price_oracle.price(asset).value == 3600 * SCALE, "price should start out composed");
+
+        // `usd_asset` is terminal, so the proposal and the leg check at `apply` both pass
+        propose_chainlink(env, leg, leg_feed.contract_address, usd_asset);
+        pass_timelock();
+        apply_change(env, leg);
+    }
+
+    #[test]
+    #[should_panic(expected: "asset-has-dependents")]
+    fn test_moving_a_leg_to_a_scaled_route_is_refused_while_a_composite_stands_on_it() {
+        let env = setup();
+        let (underlying, _) = setup_usd_asset(env, 18, 200_000_000);
+        // the leg is an ERC-4626 share listed on a USD feed, so a Scaled route is open to it
+        let leg = deploy_wrapper(underlying, 18, 1_100_000_000_000_000_000).contract_address;
+        let leg_feed = deploy_feed(8, 220_000_000);
+        add_chainlink(env, leg, chainlink_config(leg_feed.contract_address, 3600, Zero::zero()));
+        add_composite(env, leg);
+
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env
+            .oracle
+            .propose_scaled_route(
+                leg, scaled_config(underlying, leg, 1_000_000_000_000, 2 * SCALE.try_into().unwrap()),
+            );
+        pass_timelock();
+        apply_change(env, leg);
+    }
+
+    #[test]
+    #[should_panic(expected: "asset-has-dependents")]
+    fn test_deactivating_a_scaled_base_leg_is_refused() {
+        let env = setup();
+        let (leg, _) = setup_usd_asset(env, 18, 200_000_000);
+        add_scaled_over(env, leg);
+        assert!(env.oracle.dependents(leg) == 1, "the Scaled route must count as a dependent");
+
+        propose_none(env, leg);
+        pass_timelock();
+        apply_change(env, leg);
+    }
+
+    /// A leg may still move between terminal routes with composites on it: another USD feed, Pragma,
+    /// and back. Its composites reprice with it and keep pricing, and none of them stops being a
+    /// dependent.
+    #[test]
+    fn test_a_terminal_route_change_of_a_leg_applies_and_its_composites_keep_pricing() {
+        let env = setup();
+        let (leg, _) = setup_usd_asset(env, 18, 200_000_000);
+        let chainlink_asset = add_composite(env, leg);
+        let scaled_asset = add_scaled_over(env, leg);
+        assert!(env.price_oracle.price(chainlink_asset).value == SCALE * 24 / 10, "price not set up");
+        assert!(env.price_oracle.price(scaled_asset).value == SCALE * 22 / 10, "price not set up");
+
+        // another USD feed, at $3
+        let other_feed = deploy_feed(8, 300_000_000);
+        propose_chainlink(env, leg, other_feed.contract_address, Zero::zero());
+        pass_timelock();
+        apply_change(env, leg);
+        assert!(env.price_oracle.price(chainlink_asset).value == SCALE * 36 / 10, "composite not repriced");
+        assert!(env.price_oracle.price(scaled_asset).value == SCALE * 33 / 10, "composite not repriced");
+
+        // Chainlink to Pragma, at $2
+        env.pragma.set_price(PRAGMA_KEY, 2 * SCALE.try_into().unwrap());
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env.oracle.propose_pragma_route(leg, pragma_config_with(3600, 2));
+        pass_timelock();
+        apply_change(env, leg);
+        assert!(env.oracle.route_kind(leg) == PriceRouteKind::Pragma, "the leg is on Pragma");
+        assert!(env.price_oracle.price(chainlink_asset).value == SCALE * 24 / 10, "composite not repriced");
+        assert!(env.price_oracle.price(scaled_asset).value == SCALE * 22 / 10, "composite not repriced");
+
+        // and back to a USD feed
+        propose_chainlink(env, leg, other_feed.contract_address, Zero::zero());
+        pass_timelock();
+        apply_change(env, leg);
+        assert!(env.oracle.route_kind(leg) == PriceRouteKind::Chainlink, "the leg is back on Chainlink");
+
+        for asset in array![chainlink_asset, scaled_asset] {
+            assert!(env.price_oracle.price(asset).is_valid, "a composite must price through every change");
+        }
+        assert!(env.oracle.dependents(leg) == 2, "a terminal change must not move the count");
+    }
+
+    #[test]
+    fn test_a_leg_can_be_deactivated_once_its_composite_is() {
+        let env = setup();
+        let (leg, _) = setup_usd_asset(env, 18, 200_000_000);
+        let asset = add_composite(env, leg);
+
+        propose_none(env, leg);
+        pass_timelock();
+        assert_apply_refused_for_dependents(env, leg);
+        assert!(env.price_oracle.price(asset).is_valid, "a refused change must leave the composite priced");
+
+        // the composite is deactivated first, a timelock later ...
+        propose_none(env, asset);
+        pass_timelock();
+        apply_change(env, asset);
+        assert!(env.oracle.dependents(leg) == 0, "a deactivated composite is no longer a dependent");
+
+        // ... and the leg's own proposal, still inside its grace window, now applies
+        apply_change(env, leg);
+        assert!(env.oracle.route_kind(leg) == PriceRouteKind::None, "leg not deactivated");
+    }
+
+    #[test]
+    fn test_a_leg_can_turn_composite_once_its_composite_moved_to_another_leg() {
+        let env = setup();
+        let (leg, leg_feed) = setup_usd_asset(env, 18, 300_000_000_000);
+        let (other_leg, _) = setup_usd_asset(env, 18, 100_000_000);
+        let asset = add_composite(env, leg);
+        let ratio_feed = env.oracle.chainlink_config(asset).feed;
+
+        propose_chainlink(env, leg, leg_feed.contract_address, other_leg);
+        pass_timelock();
+        assert_apply_refused_for_dependents(env, leg);
+
+        // the composite is requoted in `other_leg` ...
+        propose_chainlink(env, asset, ratio_feed, other_leg);
+        pass_timelock();
+        apply_change(env, asset);
+        assert!(env.oracle.dependents(leg) == 0 && env.oracle.dependents(other_leg) == 1, "dependent not moved");
+
+        // ... which frees `leg` to become a composite on `other_leg` itself
+        apply_change(env, leg);
+        assert!(env.oracle.chainlink_config(leg).quote_asset == other_leg, "leg not made composite");
+        assert!(env.oracle.dependents(other_leg) == 2, "both now stand on the other leg");
+        for priced in array![asset, leg, other_leg] {
+            assert!(env.price_oracle.price(priced).is_valid, "every asset must price after the sequence");
+        }
+    }
+
+    /// The refusal is made at `apply` and not at proposal time, so retiring a leg costs one timelock,
+    /// not two: the composite's change and the leg's change are proposed together and applied in
+    /// order once both ETAs have passed.
+    #[test]
+    fn test_a_leg_and_its_composite_can_be_proposed_together_and_applied_in_order() {
+        let env = setup();
+        let (leg, _) = setup_usd_asset(env, 18, 200_000_000);
+        let asset = add_composite(env, leg);
+
+        propose_none(env, asset);
+        propose_none(env, leg);
+        start_cheat_block_timestamp_global(START_TIME + TIMELOCK);
+        apply_change(env, asset);
+        apply_change(env, leg);
+
+        assert!(env.oracle.route_kind(asset) == PriceRouteKind::None, "composite not deactivated");
+        assert!(env.oracle.route_kind(leg) == PriceRouteKind::None, "leg not deactivated");
+        assert!(env.oracle.dependents(leg) == 0, "no dependent left");
+    }
+
+    #[test]
+    #[should_panic(expected: "asset-has-dependents")]
+    fn test_applying_the_legs_change_before_its_composites_is_refused() {
+        let env = setup();
+        let (leg, _) = setup_usd_asset(env, 18, 200_000_000);
+        let asset = add_composite(env, leg);
+
+        propose_none(env, asset);
+        propose_none(env, leg);
+        start_cheat_block_timestamp_global(START_TIME + TIMELOCK);
+        apply_change(env, leg);
+    }
+
+    /// The count is checked when the change lands because it can grow after the proposal: listing is
+    /// instant, and a composite listed over a leg whose deactivation is pending would otherwise be
+    /// stranded at the ETA.
+    #[test]
+    #[should_panic(expected: "asset-has-dependents")]
+    fn test_a_composite_listed_during_the_timelock_blocks_the_legs_pending_change() {
+        let env = setup();
+        let (leg, _) = setup_usd_asset(env, 18, 200_000_000);
+
+        propose_none(env, leg);
+        add_composite(env, leg);
+        pass_timelock();
+        apply_change(env, leg);
+    }
+
+    #[test]
+    fn test_a_leg_with_two_composites_needs_both_gone() {
+        let env = setup();
+        let (leg, _) = setup_usd_asset(env, 18, 200_000_000);
+        let (other_leg, _) = setup_usd_asset(env, 18, 100_000_000);
+        let chainlink_asset = add_composite(env, leg);
+        let scaled_asset = add_scaled_over(env, leg);
+        assert!(env.oracle.dependents(leg) == 2, "two composites stand on the leg");
+
+        propose_none(env, leg);
+        propose_none(env, scaled_asset);
+        propose_chainlink(env, chainlink_asset, env.oracle.chainlink_config(chainlink_asset).feed, other_leg);
+        pass_timelock();
+        assert_apply_refused_for_dependents(env, leg);
+
+        apply_change(env, scaled_asset);
+        assert!(env.oracle.dependents(leg) == 1, "one composite left");
+        assert_apply_refused_for_dependents(env, leg);
+
+        apply_change(env, chainlink_asset);
+        assert!(env.oracle.dependents(leg) == 0, "no composite left");
+        apply_change(env, leg);
+        assert!(env.oracle.route_kind(leg) == PriceRouteKind::None, "leg not deactivated");
+        assert!(env.price_oracle.price(chainlink_asset).is_valid, "the moved composite must keep pricing");
+    }
+
+    /// Requires `dependents` to read `first` for `first_leg` and `second` for `second_leg`, and every
+    /// leg that has a dependent to resolve terminally: an asset with dependents is never composite
+    /// or deactivated.
+    fn assert_dependents(
+        env: Env, first_leg: ContractAddress, first: u32, second_leg: ContractAddress, second: u32, step: ByteArray,
+    ) {
+        let (first_count, second_count) = (env.oracle.dependents(first_leg), env.oracle.dependents(second_leg));
+        assert!(
+            first_count == first && second_count == second,
+            "{}: dependents are {} and {}",
+            step,
+            first_count,
+            second_count,
+        );
+        for leg in array![first_leg, second_leg] {
+            assert!(
+                env.oracle.dependents(leg) == 0 || env.oracle.price_terminal(leg).is_valid,
+                "{}: a leg with dependents must be terminal",
+                step,
+            );
+        }
+    }
+
+    /// `dependents(leg)` equals the number of assets whose live route is a composite on `leg`, through
+    /// every way a live route changes: listing, a move to another leg, a new config on the same leg, a
+    /// move to a terminal kind, deactivation, and reactivation onto the same or another leg.
+    #[test]
+    fn test_dependents_counts_the_live_composites_on_each_leg() {
+        let env = setup();
+        let (first, _) = setup_usd_asset(env, 18, 200_000_000);
+        let (second, _) = setup_usd_asset(env, 18, 100_000_000);
+        assert_dependents(env, first, 0, second, 0, "a terminal listing");
+
+        let asset = add_composite(env, first);
+        let ratio_feed = env.oracle.chainlink_config(asset).feed;
+        assert_dependents(env, first, 1, second, 0, "a composed Chainlink listing");
+        let scaled_asset = add_scaled_over(env, first);
+        assert_dependents(env, first, 2, second, 0, "a Scaled listing");
+        assert!(env.oracle.dependents(asset) == 0 && env.oracle.dependents(scaled_asset) == 0, "nothing on these");
+
+        // to another leg
+        propose_chainlink(env, asset, ratio_feed, second);
+        assert_dependents(env, first, 2, second, 0, "a proposal");
+        pass_timelock();
+        apply_change(env, asset);
+        assert_dependents(env, first, 1, second, 1, "a move to another leg");
+
+        // another ratio feed on the same leg
+        propose_chainlink(env, asset, deploy_feed(8, 130_000_000).contract_address, second);
+        pass_timelock();
+        apply_change(env, asset);
+        assert_dependents(env, first, 1, second, 1, "a new config on the same leg");
+
+        // to a terminal route, and back to a composite one
+        propose_chainlink(env, asset, deploy_feed(8, 500_000_000).contract_address, Zero::zero());
+        pass_timelock();
+        apply_change(env, asset);
+        assert_dependents(env, first, 1, second, 0, "a move to a terminal route");
+        propose_chainlink(env, asset, ratio_feed, first);
+        pass_timelock();
+        apply_change(env, asset);
+        assert_dependents(env, first, 2, second, 0, "a move from a terminal route");
+
+        // deactivated: the typed config stays behind and still names the leg, but no longer counts
+        propose_none(env, asset);
+        pass_timelock();
+        apply_change(env, asset);
+        assert!(env.oracle.chainlink_config(asset).quote_asset == first, "the config must survive deactivation");
+        assert_dependents(env, first, 1, second, 0, "a deactivation");
+
+        // reactivated onto the same leg
+        propose_chainlink(env, asset, ratio_feed, first);
+        pass_timelock();
+        apply_change(env, asset);
+        assert_dependents(env, first, 2, second, 0, "a reactivation onto the same leg");
+
+        // deactivated again and reactivated onto another leg: the old leg is not decremented twice
+        propose_none(env, asset);
+        pass_timelock();
+        apply_change(env, asset);
+        assert_dependents(env, first, 1, second, 0, "a second deactivation");
+        propose_chainlink(env, asset, ratio_feed, second);
+        pass_timelock();
+        apply_change(env, asset);
+        assert_dependents(env, first, 1, second, 1, "a reactivation onto another leg");
+
+        // a Scaled route re-proposed over the same base, and re-anchored
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env
+            .oracle
+            .propose_scaled_route(
+                scaled_asset, scaled_config(first, scaled_asset, 2_000_000_000_000, 3 * SCALE.try_into().unwrap()),
+            );
+        pass_timelock();
+        apply_change(env, scaled_asset);
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env.oracle.reanchor(scaled_asset);
+        assert_dependents(env, first, 1, second, 1, "a Scaled route change on the same base and a reanchor");
+
+        // moved to another kind: the Scaled config stays behind and still names the base
+        env.pragma.set_price(PRAGMA_KEY, 2 * SCALE.try_into().unwrap());
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env.oracle.propose_pragma_route(scaled_asset, pragma_config_with(3600, 2));
+        pass_timelock();
+        apply_change(env, scaled_asset);
+        assert!(env.oracle.scaled_config(scaled_asset).base_asset == first, "the replaced config is left in place");
+        assert_dependents(env, first, 0, second, 1, "a move from Scaled to Pragma");
+
+        // deactivated from Pragma: nothing to decrement, although the Scaled config names `first`
+        propose_none(env, scaled_asset);
+        pass_timelock();
+        apply_change(env, scaled_asset);
+        assert_dependents(env, first, 0, second, 1, "a deactivation of a terminal route");
+
+        // and back as a Scaled route
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env
+            .oracle
+            .propose_scaled_route(
+                scaled_asset, scaled_config(first, scaled_asset, 2_000_000_000_000, 3 * SCALE.try_into().unwrap()),
+            );
+        pass_timelock();
+        apply_change(env, scaled_asset);
+        assert_dependents(env, first, 1, second, 1, "a reactivation as a Scaled route");
+
+        for priced in array![asset, scaled_asset, first, second] {
+            assert!(env.price_oracle.price(priced).is_valid, "every asset must price after the sequence");
+        }
+    }
+
+    /// Only an applied change moves the count. A proposal that is cancelled, replaced or left to
+    /// expire leaves it where it was, so the count can neither go stale nor run below zero later.
+    #[test]
+    fn test_a_cancelled_or_expired_proposal_leaves_the_dependents_alone() {
+        let env = setup();
+        let (leg, _) = setup_usd_asset(env, 18, 200_000_000);
+        let (other_leg, _) = setup_usd_asset(env, 18, 100_000_000);
+        let asset = add_composite(env, leg);
+        let ratio_feed = env.oracle.chainlink_config(asset).feed;
+
+        // a move to another leg, cancelled
+        propose_chainlink(env, asset, ratio_feed, other_leg);
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env.oracle.cancel_route_change(asset);
+        assert_dependents(env, leg, 1, other_leg, 0, "a cancelled move");
+
+        // a deactivation, replaced by a move that is then left to expire and cancelled
+        propose_none(env, asset);
+        propose_chainlink(env, asset, ratio_feed, other_leg);
+        start_cheat_block_timestamp_global(get_block_timestamp() + TIMELOCK + ROUTE_CHANGE_GRACE + 1);
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env.oracle.cancel_route_change(asset);
+        assert_dependents(env, leg, 1, other_leg, 0, "an expired move");
+        assert!(env.oracle.chainlink_config(asset).quote_asset == leg, "the live route is untouched");
+
+        // the leg is still held by its one dependent ...
+        propose_none(env, leg);
+        pass_timelock();
+        assert_apply_refused_for_dependents(env, leg);
+
+        // ... and the dependent leaves exactly once
+        propose_none(env, asset);
+        pass_timelock();
+        apply_change(env, asset);
+        assert_dependents(env, leg, 0, other_leg, 0, "an applied deactivation");
+        apply_change(env, leg);
+        assert!(env.oracle.route_kind(leg) == PriceRouteKind::None, "leg not deactivated");
     }
 
     // ------------------------------------------------------------------------------------------
@@ -510,8 +987,15 @@ mod TestOracleV2 {
         add_scaled(env, asset, scaled_config(underlying, asset, 1_000_000_000_000, 2 * SCALE.try_into().unwrap()));
         assert!(env.price_oracle.price(asset).is_valid, "price should start out valid");
 
-        // the base asset's own route is changed to a composite one after the fact
-        make_composite(env, underlying, underlying_feed.contract_address, usd_asset);
+        // the base asset's own route is made composite after the fact. `apply_route_change` refuses
+        // that while the Scaled route stands on it ("asset-has-dependents"), so the config is written
+        // straight to storage: the guarantee under test is structural
+        store(
+            env.oracle.contract_address,
+            map_entry_address(selector!("chainlink_configs"), array![underlying.into()].span()),
+            array![underlying_feed.contract_address.into(), 8, 3600, usd_asset.into()].span(),
+        );
+        assert!(env.oracle.chainlink_config(underlying).quote_asset == usd_asset, "fixture: base is composite");
 
         let price = env.price_oracle.price(asset);
         assert!(!price.is_valid, "a non-terminal base leg must invalidate the price");
@@ -521,13 +1005,14 @@ mod TestOracleV2 {
     }
 
     /// The third composite kind. A `Chainlink` route is terminal or composite depending on its
-    /// *config*, not its kind, so a composed feed's quote leg can be made non-terminal after the fact
-    /// — `assert_terminal_route` only runs at write time, and the quote asset's own route can change
-    /// afterwards. The guarantee therefore has to be structural, and this is the Chainlink case of it.
+    /// *config*, not its kind, so a composed feed's quote leg is non-terminal as soon as its own config
+    /// carries a `quote_asset`. The manager API cannot get there: `assert_terminal_route` runs when the
+    /// composite is written, and `apply_route_change` refuses to make a leg composite while a composite
+    /// stands on it. The guarantee still has to be structural, for storage written around the API, and
+    /// this is the Chainlink case of it.
     ///
-    /// Live relevance: wstETH is a composed Chainlink route over ETH. If ETH were ever repointed to a
-    /// composed config, wstETH would stop pricing — which is the correct outcome, but an operational
-    /// coupling worth having pinned.
+    /// Live relevance: wstETH is a composed Chainlink route over ETH. If ETH ever carried a composed
+    /// config, wstETH would stop pricing rather than compose two levels deep.
     #[test]
     fn test_chainlink_over_non_terminal_quote_is_invalid() {
         let env = setup();
@@ -540,8 +1025,14 @@ mod TestOracleV2 {
         add_chainlink(env, asset, chainlink_config(feed.contract_address, 3600, quote));
         assert!(env.price_oracle.price(asset).value == 3600 * SCALE, "price should start out composed");
 
-        // now the quote asset itself becomes composite, one level too deep
-        make_composite(env, quote, quote_feed.contract_address, usd_asset);
+        // now the quote asset itself becomes composite, one level too deep; written straight to
+        // storage, since `apply_route_change` refuses it ("asset-has-dependents")
+        store(
+            env.oracle.contract_address,
+            map_entry_address(selector!("chainlink_configs"), array![quote.into()].span()),
+            array![quote_feed.contract_address.into(), 8, 3600, usd_asset.into()].span(),
+        );
+        assert!(env.oracle.chainlink_config(quote).quote_asset == usd_asset, "fixture: quote is composite");
 
         let price = env.price_oracle.price(asset);
         assert!(!price.is_valid, "a non-terminal quote leg must invalidate the price");
@@ -1699,13 +2190,16 @@ mod TestOracleV2 {
         env.oracle.apply_route_change(wsteth);
     }
 
-    /// The same re-check guards a Scaled route's base leg.
+    /// The same re-check guards a Scaled route's base leg. The asset is listed on a USD feed first, so
+    /// that its Scaled route is only pending while the base leg changes: a live Scaled route would
+    /// hold the base leg terminal instead ("asset-has-dependents").
     #[test]
     #[should_panic(expected: "quote-asset-not-terminal")]
     fn test_apply_rechecks_that_the_base_leg_is_still_terminal() {
         let env = setup();
-        let (asset, _) = setup_scaled(env, 1_000_000_000_000);
-        let underlying = env.oracle.scaled_config(asset).base_asset;
+        let (underlying, _) = setup_usd_asset(env, 18, 100_000_000);
+        let asset = deploy_wrapper(underlying, 18, SCALE).contract_address;
+        add_chainlink(env, asset, chainlink_config(deploy_feed(8, 100_000_000).contract_address, 3600, Zero::zero()));
         let (usdc, _) = setup_usd_asset(env, 6, 100_000_000);
 
         cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));

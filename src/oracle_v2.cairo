@@ -148,6 +148,9 @@ pub trait IOracleV2<TContractState> {
     /// `(is_pending, kind, eta)` — `kind` is only meaningful while `is_pending` is true, since
     /// `None` is itself a proposable kind
     fn pending_route_change(self: @TContractState, asset: ContractAddress) -> (bool, PriceRouteKind, u64);
+    /// number of live composite routes whose quote or base leg `asset` is. While it is non-zero,
+    /// `apply_route_change` refuses to deactivate `asset` or to make its route composite
+    fn dependents(self: @TContractState, asset: ContractAddress) -> u32;
 
     /// price of `asset` resolved without composition; the quote leg of every composite route
     fn price_terminal(self: @TContractState, asset: ContractAddress) -> AssetPrice;
@@ -175,7 +178,10 @@ pub trait IOracleV2<TContractState> {
     /// its typed config stays in place. Reactivating it is a timelocked `propose_*` route change
     fn propose_none_route(ref self: TContractState, asset: ContractAddress);
     /// applies the pending change once its ETA has passed and before `ROUTE_CHANGE_GRACE` after it;
-    /// a composite route's quote or base leg is checked again at this point
+    /// a composite route's quote or base leg is checked again at this point. A change that would
+    /// leave `asset` without a terminal route (a deactivation, a `Scaled` route, a Chainlink route
+    /// with a `quote_asset`) is refused with `asset-has-dependents` while a live composite route
+    /// stands on `asset`: re-route or deactivate those first, see `dependents`
     fn apply_route_change(ref self: TContractState, asset: ContractAddress);
     fn cancel_route_change(ref self: TContractState, asset: ContractAddress);
 
@@ -243,6 +249,13 @@ pub mod OracleV2 {
         // its new route is public for the whole timelock. Without it, `apply` of a `None` route and an
         // `add_*` in one multicall would swap a live asset's route with no notice of the new config.
         listed: Map<ContractAddress, bool>,
+        // asset -> number of live composite routes whose quote or base leg it is (a Chainlink route
+        // with this `quote_asset`, a Scaled route with this `base_asset`). A composite prices invalid
+        // unless its leg is terminal, so while the count is non-zero `apply_route_change` refuses to
+        // deactivate the asset or to make its route composite. Kept exact by every path that sets a
+        // live route (`add_*`, `apply_route_change`); a deactivated dependent is not counted, as only
+        // the live route kind decides, not the typed config it leaves behind.
+        dependents: Map<ContractAddress, u32>,
         chainlink_configs: Map<ContractAddress, ChainlinkConfig>,
         scaled_configs: Map<ContractAddress, ScaledConfig>,
         pragma_configs: Map<ContractAddress, OracleConfig>,
@@ -856,6 +869,43 @@ pub mod OracleV2 {
             self.emit(SetRoute { asset, kind });
         }
 
+        /// The asset the live route of `asset` composes over: the `quote_asset` of a Chainlink route
+        /// (zero when the feed is USD denominated), the `base_asset` of a Scaled route, zero for
+        /// `Pragma` and `None`. It goes by the live route kind, because a typed config outlives its
+        /// route: a deactivated asset, or one moved to another kind, keeps the old config in storage.
+        fn route_leg(self: @ContractState, asset: ContractAddress) -> ContractAddress {
+            match self.routes.read(asset) {
+                PriceRouteKind::Chainlink => self.chainlink_configs.read(asset).quote_asset,
+                PriceRouteKind::Scaled => self.scaled_configs.read(asset).base_asset,
+                _ => Zero::zero(),
+            }
+        }
+
+        /// Moves one dependent from `old_leg` to `new_leg` in the `dependents` count, where zero
+        /// stands for "no leg". Called with the leg an asset's live route had before a write and the
+        /// one it has after, so the count of an asset always equals the number of live composite
+        /// routes standing on it. The decrement cannot underflow while that holds: `old_leg` was
+        /// counted when the route that named it went live.
+        fn move_dependent(ref self: ContractState, old_leg: ContractAddress, new_leg: ContractAddress) {
+            if old_leg == new_leg {
+                return;
+            }
+            if old_leg.is_non_zero() {
+                self.dependents.write(old_leg, self.dependents.read(old_leg) - 1);
+            }
+            if new_leg.is_non_zero() {
+                self.dependents.write(new_leg, self.dependents.read(new_leg) + 1);
+            }
+        }
+
+        /// A composite route needs its leg to be terminal (`assert_terminal_route`), and `resolve`
+        /// prices it invalid otherwise. An asset that live composites stand on must therefore keep a
+        /// terminal route, or their pairs freeze, repayments included, with their own configs
+        /// unchanged.
+        fn assert_no_dependents(self: @ContractState, asset: ContractAddress) {
+            assert!(self.dependents.read(asset) == 0, "asset-has-dependents");
+        }
+
         /// `assert_oracle_config` plus the rejection of the summary-stats TWAP parameters, which this
         /// router does not implement. Ignoring them would give an operator a config that reads as a
         /// TWAP and resolves to spot.
@@ -1054,6 +1104,10 @@ pub mod OracleV2 {
             (self.pending_active.read(asset), self.pending_kinds.read(asset), self.pending_etas.read(asset))
         }
 
+        fn dependents(self: @ContractState, asset: ContractAddress) -> u32 {
+            self.dependents.read(asset)
+        }
+
         fn price_terminal(self: @ContractState, asset: ContractAddress) -> AssetPrice {
             self.resolve(asset, true)
         }
@@ -1103,6 +1157,8 @@ pub mod OracleV2 {
             self.chainlink_configs.write(asset, config);
             self.emit(SetChainlinkConfig { asset, pending: false, config });
             self.set_route(asset, PriceRouteKind::Chainlink);
+            // a never-listed asset had no leg; count the one it starts with
+            self.move_dependent(Zero::zero(), self.route_leg(asset));
         }
 
         fn add_scaled_asset(ref self: ContractState, asset: ContractAddress, config: ScaledConfig) {
@@ -1118,6 +1174,7 @@ pub mod OracleV2 {
                     },
                 );
             self.set_route(asset, PriceRouteKind::Scaled);
+            self.move_dependent(Zero::zero(), self.route_leg(asset));
         }
 
         fn add_pragma_asset(ref self: ContractState, asset: ContractAddress, config: OracleConfig) {
@@ -1168,6 +1225,15 @@ pub mod OracleV2 {
         /// base leg of a composite config was terminal when the change was proposed; it is checked
         /// again here, since the leg's own route may have changed in between, so that a change that can
         /// only price invalid fails loudly instead of landing.
+        ///
+        /// The same holds in the other direction. A change that leaves `asset` without a terminal
+        /// route (`None`, `Scaled`, or Chainlink with a `quote_asset`) is refused while a live
+        /// composite stands on `asset`, since every such composite would price invalid from this
+        /// call on with its own config untouched. A change between terminal routes (another USD
+        /// feed, Chainlink to Pragma or back) is not affected. The check is made here and not when
+        /// the change is proposed, so that the dependents' changes and the leg's change can be
+        /// proposed together and wait out one timelock side by side; they only have to be applied
+        /// in order, dependents first, which fits in one multicall.
         fn apply_route_change(ref self: ContractState, asset: ContractAddress) {
             self.assert_manager();
             assert!(self.pending_active.read(asset), "no-pending-route-change");
@@ -1177,18 +1243,23 @@ pub mod OracleV2 {
             assert!(now >= eta, "route-change-timelocked");
             assert!(now <= eta + ROUTE_CHANGE_GRACE, "route-change-expired");
 
+            // the leg of the route being replaced, read before any config is overwritten
+            let old_leg = self.route_leg(asset);
+
             match kind {
                 // a delisting stages no config
-                PriceRouteKind::None => {},
+                PriceRouteKind::None => { self.assert_no_dependents(asset); },
                 PriceRouteKind::Chainlink => {
                     let config = self.pending_chainlink_configs.read(asset);
                     if config.quote_asset.is_non_zero() {
+                        self.assert_no_dependents(asset);
                         self.assert_terminal_route(config.quote_asset);
                     }
                     self.chainlink_configs.write(asset, config);
                     self.emit(SetChainlinkConfig { asset, pending: false, config });
                 },
                 PriceRouteKind::Scaled => {
+                    self.assert_no_dependents(asset);
                     // re-anchor on application: the anchor taken at proposal time is stale by the
                     // length of the timelock. `write_anchor` re-checks the anchor against the
                     // ceiling, which the staged config was only checked against at proposal time.
@@ -1206,6 +1277,7 @@ pub mod OracleV2 {
 
             self.clear_pending(asset, kind);
             self.set_route(asset, kind);
+            self.move_dependent(old_leg, self.route_leg(asset));
         }
 
         fn cancel_route_change(ref self: ContractState, asset: ContractAddress) {
