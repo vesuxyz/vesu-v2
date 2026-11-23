@@ -267,10 +267,125 @@ mod TestPriceGuard {
         let (asset, _) = usd_asset(env, 100 * ONE);
         set_guard(env, asset, pct(3), 0);
         set_reference(env, asset, 'REF/USD', 50 * SCALE);
+        // the gap is measured on the smaller price: 50 on 50, and 100 on 100
         let check = env.guard.price_check(asset);
-        assert!(!check.confirmed && check.deviation == 50 * PERCENT, "a reference at half must hold");
+        assert!(!check.confirmed && check.deviation == 100 * PERCENT, "a reference at half must hold");
         set_reference(env, asset, 'REF/USD', 200 * SCALE);
-        assert!(!env.guard.price_check(asset).confirmed, "a reference at double must hold");
+        let check = env.guard.price_check(asset);
+        assert!(!check.confirmed && check.deviation == 100 * PERCENT, "a reference at double must hold");
+    }
+
+    /// A USD quoted Chainlink asset on an 18 decimal feed, so that the routed price can be set to
+    /// the wei, as the reference can.
+    fn usd_asset_to_the_wei(env: Env, price: u256) -> (ContractAddress, IMockChainlinkFeedDispatcher) {
+        let asset = deploy_asset_with_decimals(alice(), 18).contract_address;
+        let answer: u128 = price.try_into().unwrap();
+        let feed = IMockChainlinkFeedDispatcher {
+            contract_address: deploy_with_args("MockChainlinkFeed", array![18, answer.into()]),
+        };
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env
+            .oracle
+            .add_chainlink_asset(
+                asset,
+                ChainlinkConfig {
+                    feed: feed.contract_address, feed_decimals: 0, max_staleness: 3600, quote_asset: Zero::zero(),
+                },
+            );
+        (asset, feed)
+    }
+
+    /// The same two prices measure the same whichever source reads the higher one: $2,000 against
+    /// $2,400 is 400 on 2,000, 20%, both ways round, and is held under an 18% bound both ways round.
+    /// Measured on the routed price instead, a routed $2,400 would read 16.7% and pass.
+    #[test]
+    fn test_deviation_is_the_same_with_the_two_prices_swapped() {
+        let env = setup();
+        let (asset, feed) = usd_asset(env, 2000 * ONE);
+        set_guard(env, asset, pct(18), 0);
+
+        set_reference(env, asset, 'REF/USD', 2400 * SCALE);
+        let reference_higher = env.guard.price_check(asset);
+        assert!(reference_higher.has_reference && reference_higher.deviation == 20 * PERCENT, "400 on 2,000 is 20%");
+        assert!(!reference_higher.confirmed, "20% must hold under an 18% bound");
+
+        feed.set_answer(2400 * ONE);
+        set_reference(env, asset, 'REF/USD', 2000 * SCALE);
+        assert!(env.price_oracle.price(asset).value == 2400 * SCALE, "fixture: the routed price is now the higher");
+        let routed_higher = env.guard.price_check(asset);
+        assert!(routed_higher.has_reference && routed_higher.deviation == 20 * PERCENT, "swapped, still 20%");
+        assert!(!routed_higher.confirmed, "swapped, 20% must still hold under an 18% bound");
+
+        let (deviation, is_valid) = env.oracle.reference_deviation(asset);
+        assert!(is_valid && deviation == 20 * PERCENT, "the view reports the same measurement");
+    }
+
+    /// The bound sits at the same place in both directions: a gap of exactly 3% of the smaller price
+    /// is confirmed whichever source is the higher one, and one unit of deviation more is held. With
+    /// the smaller price at exactly $1, one wei of gap is one unit of deviation.
+    #[test]
+    fn test_deviation_bound_is_the_same_in_both_directions() {
+        let env = setup();
+        let at_the_bound = 103 * PERCENT; // $1.03
+
+        // the reference is the higher price
+        let (asset, _) = usd_asset_to_the_wei(env, SCALE);
+        set_guard(env, asset, pct(3), 0);
+        set_reference(env, asset, 'REF/USD', at_the_bound);
+        let check = env.guard.price_check(asset);
+        assert!(check.confirmed && check.deviation == 3 * PERCENT, "a reference 3% above must pass");
+        set_reference(env, asset, 'REF/USD', at_the_bound + 1);
+        let check = env.guard.price_check(asset);
+        assert!(!check.confirmed && check.deviation == 3 * PERCENT + 1, "a reference past 3% above must hold");
+
+        // the routed price is the higher one
+        let (asset, feed) = usd_asset_to_the_wei(env, at_the_bound);
+        set_guard(env, asset, pct(3), 0);
+        set_reference(env, asset, 'REF/USD', SCALE);
+        let check = env.guard.price_check(asset);
+        assert!(check.confirmed && check.deviation == 3 * PERCENT, "a routed price 3% above must pass");
+        feed.set_answer((at_the_bound + 1).try_into().unwrap());
+        let check = env.guard.price_check(asset);
+        assert!(!check.confirmed && check.deviation == 3 * PERCENT + 1, "a routed price past 3% above must hold");
+    }
+
+    /// A gap too large to express is still a gap. A composite route can price an asset anywhere in
+    /// the u256 range, and against a reference of one wei the quotient no longer fits: the guard
+    /// reports the largest deviation there is and holds, at any bound, instead of reverting.
+    #[test]
+    fn test_an_unrepresentable_deviation_holds_without_reverting() {
+        let env = setup();
+        // 1e28 of a quote asset that is itself worth $1e30: $1e58, or 1e76 in SCALE, which is just
+        // inside the u256 range
+        let (quote, _) = usd_asset(env, 1_000_000_000_000_000_000_000_000_000_000 * ONE);
+        let asset = deploy_asset_with_decimals(alice(), 18).contract_address;
+        let ratio = deploy_feed(10_000_000_000_000_000_000_000_000_000 * ONE);
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env
+            .oracle
+            .add_chainlink_asset(
+                asset,
+                ChainlinkConfig {
+                    feed: ratio.contract_address, feed_decimals: 0, max_staleness: 3600, quote_asset: quote,
+                },
+            );
+        let routed = env.price_oracle.price(asset);
+        assert!(routed.is_valid, "fixture: the composed price must fit and be valid");
+        // (routed - 1) * SCALE has to overflow a u256 for the quotient not to fit
+        let max: u256 = core::num::traits::Bounded::MAX;
+        assert!(routed.value > max / SCALE + 1, "fixture: the routed price must be large enough");
+
+        set_guard(env, asset, pct(100), 0);
+        set_reference(env, asset, 'REF/USD', 1);
+        assert!(env.oracle.reference_price(asset).is_valid, "fixture: a one wei reference is valid");
+
+        let check = env.guard.price_check(asset);
+        assert!(check.has_reference, "the gap is measured");
+        assert!(check.deviation == max, "an unrepresentable gap reads as the largest value");
+        assert!(!check.confirmed, "and holds even at the widest bound");
+
+        let (deviation, is_valid) = env.oracle.reference_deviation(asset);
+        assert!(is_valid && deviation == max, "the view must not revert either");
     }
 
     /// A broken reference must never be able to hold liquidations by going dark: dead, stale and unset

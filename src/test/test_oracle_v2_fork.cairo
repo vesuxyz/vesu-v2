@@ -1623,7 +1623,8 @@ mod TestOracleV2Fork {
             let check = guard.price_check(asset);
             assert!(!check.confirmed, "the guard must hold liquidations at the incident block");
             assert!(check.has_reference, "the deviation must be measured");
-            assert!(check.deviation >= 45 * PERCENT && check.deviation <= 55 * PERCENT, "deviation must be ~50%");
+            // measured on the smaller price, the reference: a routed price at about 2.04x reads ~104%
+            assert!(check.deviation >= 100 * PERCENT && check.deviation <= 108 * PERCENT, "deviation must be ~104%");
             assert!(check.has_history, "the Chainlink history must be readable on mainnet");
             assert!(check.jump <= PERCENT, "Chainlink must not have moved more than 1% within the hold");
         }

@@ -1089,10 +1089,17 @@ mod TestOracleV2 {
         assert!(is_valid, "deviation should be valid while both prices are");
         assert!(deviation == PERCENT, "a 30 gap on 3000 is 1%");
 
-        // a reference below the routed price reports the same magnitude
+        // a reference below the routed price is the divisor: the gap is measured on the smaller price
         env.pragma.set_price(REFERENCE_KEY, 2970 * SCALE.try_into().unwrap());
-        let (deviation, _) = env.oracle.reference_deviation(asset);
-        assert!(deviation == PERCENT, "deviation must be an absolute value");
+        let (deviation, is_valid) = env.oracle.reference_deviation(asset);
+        assert!(is_valid && deviation == SCALE / 99, "a 30 gap on 2970 is 1/99, rounded down");
+
+        // and the same two prices the other way round measure the same
+        let (swapped, _) = setup_usd_asset(env, 18, 297_000_000_000);
+        env.pragma.set_price(REFERENCE_KEY, 3000 * SCALE.try_into().unwrap());
+        set_reference(env, swapped, reference_config(3600));
+        let (deviation, is_valid) = env.oracle.reference_deviation(swapped);
+        assert!(is_valid && deviation == SCALE / 99, "deviation must not depend on which price is higher");
     }
 
     /// The comparison is against what the pools read, so for a composite route it is the composed
@@ -1122,7 +1129,7 @@ mod TestOracleV2 {
         env.pragma.set_price(REFERENCE_KEY, SCALE.try_into().unwrap());
         set_reference(env, asset, reference_config(3600));
         let (deviation, _) = env.oracle.reference_deviation(asset);
-        assert!(deviation > 99 * PERCENT, "fixture should diverge by nearly 100%");
+        assert!(deviation == 2999 * SCALE, "fixture should diverge widely: a 2999 gap on a reference of 1");
         let after = env.price_oracle.price(asset);
         assert!(after.value == before.value && after.is_valid, "a divergent reference must not move the price");
 

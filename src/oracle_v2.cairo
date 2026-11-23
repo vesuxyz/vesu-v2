@@ -638,20 +638,31 @@ pub mod OracleV2 {
             }
         }
 
-        /// Deviation of the reference from the price the pools read, relative to the latter.
+        /// Deviation between the reference and the price the pools read: their absolute difference
+        /// relative to the smaller of the two. Dividing by the smaller price makes the result depend
+        /// only on the ratio of the two prices, not on which source reads higher: the check asks
+        /// whether two sources disagree, without deciding which of them is right.
         /// `(0, false)` unless both prices are valid, so a dead or stale reference measures nothing.
+        ///
+        /// The measurement is not capped at 100%: a reference at half the routed price reads 100%,
+        /// and so does one at double. `max_deviation` itself stays capped at 100% by
+        /// `set_guard_config`. A gap too large for the quotient to fit a u256 is still a measured
+        /// one: it is reported as the largest value, which is past any bound, rather than reverting.
         fn deviation_of(self: @ContractState, asset: ContractAddress) -> (u256, bool) {
             let routed = self.resolve(asset, false);
             let reference = self.price_pragma(self.reference_pragma_configs.read(asset));
-            if !routed.is_valid || !reference.is_valid || routed.value == 0 {
+            if !routed.is_valid || !reference.is_valid || routed.value == 0 || reference.value == 0 {
                 return (0, false);
             }
-            let delta = if reference.value > routed.value {
-                reference.value - routed.value
+            let (delta, smaller) = if reference.value > routed.value {
+                (reference.value - routed.value, routed.value)
             } else {
-                routed.value - reference.value
+                (routed.value - reference.value, reference.value)
             };
-            (u256_mul_div(delta, SCALE, routed.value, Rounding::Floor), true)
+            match checked_mul_div(delta, SCALE, smaller) {
+                Option::Some(deviation) => (deviation, true),
+                Option::None => (core::num::traits::Bounded::<u256>::MAX, true),
+            }
         }
 
         /// Reads a Chainlink round through `safe_call`; `None` for a failed, malformed or empty one.
@@ -1007,8 +1018,12 @@ pub mod OracleV2 {
             self.price_pragma(self.reference_pragma_configs.read(asset))
         }
 
-        /// Deviation of the reference from the price the pools actually read, relative to the
-        /// latter. Deliberately never an invalidation rule: an invalid price blocks every action on
+        /// Deviation between the reference and the price the pools actually read, relative to the
+        /// smaller of the two, so that it depends only on their ratio and not on which source reads
+        /// higher. It can exceed 100% (a reference at half the routed price reads 100%, as does one
+        /// at double), while `max_deviation` stays capped at 100% by `set_guard_config`; a gap too
+        /// large to represent reads as the largest u256.
+        /// Deliberately never an invalidation rule: an invalid price blocks every action on
         /// the pair, repayments included (§6.0), so a rule that fires whenever two sources drift
         /// apart would freeze markets on ordinary feed lag and hand anyone able to move one source a
         /// way to freeze them on demand. The guard (§6.7) uses the same measurement more narrowly:
