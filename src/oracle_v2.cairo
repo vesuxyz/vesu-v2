@@ -98,7 +98,9 @@ pub struct ScaledConfig {
 /// while a price looks wrong. A zero threshold switches that check off.
 #[derive(PartialEq, Copy, Drop, Serde, Default, starknet::Store)]
 pub struct GuardConfig {
-    /// [SCALE] largest tolerated deviation of the Pragma reference from the routed price
+    /// [SCALE] largest tolerated deviation of the Pragma reference from the routed price. It governs
+    /// the asset's own price and, where the asset is the quote or base leg of a composite route, that
+    /// composite too: the composite is held while this asset's price fails this check.
     pub max_deviation: u128,
     /// [SCALE] largest tolerated move of this asset's Chainlink feed within `jump_hold`. It governs the
     /// asset's own feed and, where the asset is the quote or base leg of a composite route, that leg
@@ -114,7 +116,9 @@ pub struct GuardConfig {
 pub struct PriceCheck {
     /// false: hold liquidations and risk-raising actions on pairs listing this asset
     pub confirmed: bool,
-    /// [SCALE] deviation of the reference from the routed price; 0 when not measured
+    /// [SCALE] deviation of the asset's own reference from its routed price; 0 when not measured. For
+    /// a composite route `confirmed` can be false while this is within the asset's bound: its quote
+    /// or base leg failed the leg's own deviation check, whose numbers `price_check(leg)` reports
     pub deviation: u256,
     /// whether a deviation was measured: the check is on and both prices are valid
     pub has_reference: bool,
@@ -938,7 +942,9 @@ pub mod OracleV2 {
         /// non-zero threshold in its `GuardConfig`:
         /// * deviation: the Pragma reference is valid and further than `max_deviation` from the
         ///   routed price. A dead, stale or unset reference measures nothing and passes, so a broken
-        ///   reference can never block liquidations by itself going dark.
+        ///   reference can never block liquidations by itself going dark. A composite route must
+        ///   pass this check for its quote or base leg too: the leg's routed price against the leg's
+        ///   own reference, under the leg's own `max_deviation`, passing in the same cases.
         /// * jump: a Chainlink leg of the route moved more than its `max_jump` within its
         ///   `jump_hold` — the asset's own feed and, for a composite route, the quote or base leg
         ///   under that leg's own config. An unreadable history passes.
@@ -958,16 +964,37 @@ pub mod OracleV2 {
 
             // the legs whose feed can move the routed price: one level, mirroring `resolve`
             let mut legs: Array<ContractAddress> = array![];
+            // the quote or base leg a composite route is multiplied by; none for a terminal route
+            let mut composed_leg: Option<ContractAddress> = Option::None;
             match self.routes.read(asset) {
                 PriceRouteKind::Chainlink => {
                     legs.append(asset);
                     let quote_asset = self.chainlink_configs.read(asset).quote_asset;
                     if quote_asset.is_non_zero() {
                         legs.append(quote_asset);
+                        composed_leg = Option::Some(quote_asset);
                     }
                 },
-                PriceRouteKind::Scaled => legs.append(self.scaled_configs.read(asset).base_asset),
+                PriceRouteKind::Scaled => {
+                    let base_asset = self.scaled_configs.read(asset).base_asset;
+                    legs.append(base_asset);
+                    composed_leg = Option::Some(base_asset);
+                },
                 _ => {},
+            }
+
+            // A composite is priced off its leg, so a leg price that the leg's own deviation check
+            // rejects must not be confirmed through the composite: a pair listing the composite but
+            // not the leg never asks about the leg, and the composite's own reference may be unset,
+            // dark or under a looser bound. The leg is measured against its own reference under its
+            // own config; as for the asset itself, a check that is off or measures nothing passes.
+            let mut leg_deviation_passes = true;
+            if let Option::Some(leg) = composed_leg {
+                let leg_config = self.guard_configs.read(leg);
+                if leg_config.max_deviation != 0 {
+                    let (leg_deviation, leg_has_reference) = self.deviation_of(leg);
+                    leg_deviation_passes = !leg_has_reference || leg_deviation <= leg_config.max_deviation.into();
+                }
             }
 
             let mut jump_passes = true;
@@ -988,7 +1015,7 @@ pub mod OracleV2 {
             }
 
             PriceCheck {
-                confirmed: deviation_passes && jump_passes,
+                confirmed: deviation_passes && leg_deviation_passes && jump_passes,
                 deviation,
                 has_reference,
                 jump,

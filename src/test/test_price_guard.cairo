@@ -769,6 +769,277 @@ mod TestPriceGuard {
         assert!(!check.confirmed && check.has_history, "a STRK drop past its bound must hold xSTRK");
     }
 
+    /// A composite Chainlink asset: a ratio feed at `ratio` quoted in `quote_asset`, with no guard
+    /// config and no reference of its own.
+    fn composite_asset(
+        env: Env, quote_asset: ContractAddress, ratio: u128,
+    ) -> (ContractAddress, IMockChainlinkFeedDispatcher) {
+        let asset = deploy_asset_with_decimals(alice(), 18).contract_address;
+        let feed = deploy_feed(ratio);
+        feed.set_updated_at(START_TIME - 1000);
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env
+            .oracle
+            .add_chainlink_asset(
+                asset,
+                ChainlinkConfig { feed: feed.contract_address, feed_decimals: 0, max_staleness: 3600, quote_asset },
+            );
+        (asset, feed)
+    }
+
+    /// A composite is priced off its quote leg, so a leg price that the leg's own deviation check
+    /// rejects holds the composite too — even a composite with no reference of its own, which a pair
+    /// not listing the leg would otherwise confirm.
+    #[test]
+    fn test_a_deviation_on_the_quote_leg_holds_the_composite() {
+        let env = setup();
+        // the leg routes at $120 against a reference of $100: past its 10% bound
+        let (quote, _) = usd_asset(env, 120 * ONE);
+        set_guard(env, quote, pct(10), 0);
+        set_reference(env, quote, 'QUOTE/USD', 100 * SCALE);
+        // 2 of the leg per unit
+        let (composite, _) = composite_asset(env, quote, 2 * ONE);
+
+        assert!(!env.guard.price_check(quote).confirmed, "fixture: the leg's own check must hold");
+        let check = env.guard.price_check(composite);
+        assert!(!check.confirmed, "a leg past its deviation bound must hold the composite");
+        assert!(check.deviation == 0 && !check.has_reference, "the composite itself measured nothing");
+        // the guard never reprices: the composite still reads the leg price that was not confirmed
+        let price = env.price_oracle.price(composite);
+        assert!(price.is_valid && price.value == 240 * SCALE, "the guard must not move or invalidate the price");
+
+        // once the leg's reference agrees with its routed price, both are confirmed
+        set_reference(env, quote, 'QUOTE/USD', 120 * SCALE);
+        assert!(env.guard.price_check(quote).confirmed, "fixture: the leg is confirmed again");
+        assert!(env.guard.price_check(composite).confirmed, "a confirmed leg must release the composite");
+    }
+
+    /// The same for a `Scaled` route and its base leg.
+    #[test]
+    fn test_a_deviation_on_the_base_leg_holds_the_scaled_asset() {
+        let env = setup();
+        let (base, _) = usd_asset(env, 120 * ONE);
+        set_guard(env, base, pct(10), 0);
+        set_reference(env, base, 'BASE/USD', 100 * SCALE);
+        let wrapper = IMockERC4626Dispatcher {
+            contract_address: deploy_with_args("MockERC4626", array![base.into(), 18, 1_100_000_000_000_000_000, 0]),
+        };
+        let scaled = wrapper.contract_address;
+        cheat_caller_address(env.oracle.contract_address, manager(), CheatSpan::TargetCalls(1));
+        env
+            .oracle
+            .add_scaled_asset(
+                scaled,
+                ScaledConfig {
+                    base_asset: base,
+                    wrapper: scaled,
+                    share_decimals: 0,
+                    underlying_decimals: 0,
+                    ref_rate: 0,
+                    ref_timestamp: 0,
+                    max_growth_per_second: 1_000_000_000_000,
+                    min_rate_ratio: 990_000_000_000_000_000,
+                    max_rate: 2 * SCALE.try_into().unwrap(),
+                    anchor_headroom: 0,
+                },
+            );
+        assert!(env.price_oracle.price(scaled).is_valid, "fixture: the scaled price must be valid");
+
+        assert!(!env.guard.price_check(base).confirmed, "fixture: the base leg's own check must hold");
+        let check = env.guard.price_check(scaled);
+        assert!(!check.confirmed, "a base leg past its deviation bound must hold the scaled asset");
+        assert!(check.deviation == 0 && !check.has_reference, "the scaled asset itself measured nothing");
+
+        set_reference(env, base, 'BASE/USD', 120 * SCALE);
+        assert!(env.guard.price_check(scaled).confirmed, "a confirmed base leg must release the scaled asset");
+    }
+
+    /// The leg's bound applies whatever the composite's own check says: a composite whose own
+    /// reference sits within its own, looser bound is still held while the leg is past its tighter
+    /// one. The reported deviation stays the composite's own measurement.
+    #[test]
+    fn test_the_leg_bound_holds_a_composite_within_its_own_bound() {
+        let env = setup();
+        let (quote, _) = usd_asset(env, 120 * ONE);
+        set_guard(env, quote, pct(10), 0);
+        set_reference(env, quote, 'QUOTE/USD', 100 * SCALE);
+        // routed at 2 x $120 = $240, its own reference 5% above that, under a 20% bound
+        let (composite, _) = composite_asset(env, quote, 2 * ONE);
+        set_guard(env, composite, pct(20), 0);
+        set_reference(env, composite, 'COMPOSITE/USD', 252 * SCALE);
+
+        let check = env.guard.price_check(composite);
+        assert!(check.has_reference && check.deviation == 5 * PERCENT, "the reported deviation must be its own");
+        assert!(!check.confirmed, "the leg's tighter bound must hold the composite");
+
+        // the leg's bound, not the composite's, is what holds it
+        set_guard(env, quote, pct(50), 0);
+        let check = env.guard.price_check(composite);
+        assert!(check.confirmed && check.deviation == 5 * PERCENT, "a leg within its bound must release it");
+    }
+
+    /// A leg's reference that is unset, stale or short of its sources measures nothing and passes, as
+    /// it does for the leg itself: a broken reference must not hold a composite by going dark.
+    #[test]
+    fn test_a_leg_reference_that_measures_nothing_passes_the_composite() {
+        let env = setup();
+        let (quote, _) = usd_asset(env, 120 * ONE);
+        set_guard(env, quote, pct(10), 0);
+        let (composite, _) = composite_asset(env, quote, 2 * ONE);
+
+        assert!(env.guard.price_check(composite).confirmed, "an unset leg reference must pass");
+
+        set_reference(env, quote, 'QUOTE/USD', 100 * SCALE);
+        assert!(!env.guard.price_check(composite).confirmed, "fixture: a live divergent leg reference holds");
+
+        env.pragma.set_last_updated_timestamp('QUOTE/USD', START_TIME - 3601);
+        assert!(env.guard.price_check(composite).confirmed, "a stale leg reference must pass");
+
+        env.pragma.set_last_updated_timestamp('QUOTE/USD', 0);
+        assert!(!env.guard.price_check(composite).confirmed, "fixture: the leg reference is fresh again");
+
+        // one source where the reference config asks for two
+        env.pragma.set_num_sources_aggregated('QUOTE/USD', 1);
+        assert!(env.guard.price_check(composite).confirmed, "a leg reference short of its sources must pass");
+    }
+
+    /// A zero `max_deviation` on the leg switches the leg's check off for its composites too.
+    #[test]
+    fn test_a_leg_with_its_deviation_check_off_passes_the_composite() {
+        let env = setup();
+        let (quote, _) = usd_asset(env, 120 * ONE);
+        set_reference(env, quote, 'QUOTE/USD', 50 * SCALE);
+        let (composite, _) = composite_asset(env, quote, 2 * ONE);
+
+        set_guard(env, quote, pct(10), 0);
+        assert!(!env.guard.price_check(composite).confirmed, "fixture: with the leg's check on it holds");
+
+        set_guard(env, quote, 0, 0);
+        assert!(env.guard.price_check(composite).confirmed, "a leg with its check off must pass");
+    }
+
+    #[test]
+    fn test_a_leg_within_its_deviation_bound_confirms_the_composite() {
+        let env = setup();
+        // the leg's reference is 1% above its routed $100, under a 10% bound
+        let (quote, _) = usd_asset(env, 100 * ONE);
+        set_guard(env, quote, pct(10), 0);
+        set_reference(env, quote, 'QUOTE/USD', 101 * SCALE);
+        let (composite, _) = composite_asset(env, quote, 2 * ONE);
+
+        assert!(env.guard.price_check(quote).confirmed, "fixture: the leg is within its bound");
+        assert!(env.guard.price_check(composite).confirmed, "a leg within its bound must confirm the composite");
+    }
+
+    /// `setup_market` with a composite collateral: a ratio feed at 1.0 over a leg at $1 that is not
+    /// listed in the pool. The leg has a 10% deviation bound and a matching reference; the composite
+    /// has no guard config and no reference of its own.
+    /// # Returns
+    /// * the market, the leg and the leg's feed
+    fn setup_composite_market() -> (Market, ContractAddress, IMockChainlinkFeedDispatcher) {
+        let env = setup();
+        let (leg, leg_feed) = usd_asset(env, ONE);
+        set_guard(env, leg, pct(10), 0);
+        set_reference(env, leg, 'LEG/USD', SCALE);
+        let (collateral, collateral_feed) = composite_asset(env, leg, ONE);
+        let (debt, debt_feed) = usd_asset(env, ONE);
+        debt_feed.set_updated_at(START_TIME);
+        set_guard(env, debt, pct(2), pct(5));
+        set_reference(env, debt, 'DEBT/USD', SCALE);
+
+        let pool_address = deploy_with_args(
+            "Pool", array!['PoolName', owner().into(), curator().into(), env.oracle.contract_address.into()],
+        );
+        let pool = IPoolDispatcher { contract_address: pool_address };
+
+        let collateral_token = IERC20Dispatcher { contract_address: collateral };
+        let debt_token = IERC20Dispatcher { contract_address: debt };
+        cheat_caller_address(collateral, alice(), CheatSpan::TargetCalls(1));
+        collateral_token.transfer(curator(), 10 * SCALE);
+        cheat_caller_address(debt, alice(), CheatSpan::TargetCalls(1));
+        debt_token.transfer(curator(), 50 * SCALE);
+        for account in array![alice(), curator()] {
+            cheat_caller_address(collateral, account, CheatSpan::TargetCalls(1));
+            collateral_token.approve(pool_address, 100 * SCALE);
+            cheat_caller_address(debt, account, CheatSpan::TargetCalls(1));
+            debt_token.approve(pool_address, 100 * SCALE);
+        }
+
+        cheat_caller_address(pool_address, curator(), CheatSpan::TargetCalls(1));
+        pool.add_asset(asset_params(collateral), interest_rate_config());
+        cheat_caller_address(pool_address, curator(), CheatSpan::TargetCalls(1));
+        pool.add_asset(asset_params(debt), interest_rate_config());
+        cheat_caller_address(pool_address, curator(), CheatSpan::TargetCalls(1));
+        pool
+            .set_pair_config(
+                collateral,
+                debt,
+                PairConfig { max_ltv: (80 * PERCENT).try_into().unwrap(), liquidation_factor: 0, debt_cap: 0 },
+            );
+
+        // the curator lends 20 of the debt asset, alice borrows 7 against 10 (70% LTV)
+        cheat_caller_address(pool_address, curator(), CheatSpan::TargetCalls(1));
+        pool
+            .modify_position(
+                ModifyPositionParams {
+                    collateral_asset: debt,
+                    debt_asset: collateral,
+                    user: curator(),
+                    collateral: Amount { denomination: AmountDenomination::Assets, value: (20 * SCALE).into() },
+                    debt: Default::default(),
+                },
+            );
+        cheat_caller_address(pool_address, alice(), CheatSpan::TargetCalls(1));
+        pool
+            .modify_position(
+                ModifyPositionParams {
+                    collateral_asset: collateral,
+                    debt_asset: debt,
+                    user: alice(),
+                    collateral: Amount { denomination: AmountDenomination::Assets, value: (10 * SCALE).into() },
+                    debt: Amount { denomination: AmountDenomination::Assets, value: (7 * SCALE).into() },
+                },
+            );
+        let (solvent, _, _) = pool.check_collateralization(collateral, debt, alice());
+        assert!(solvent, "fixture: the position must start out solvent");
+
+        let market = Market {
+            env,
+            pool,
+            safe_pool: IPoolSafeDispatcher { contract_address: pool_address },
+            collateral,
+            debt,
+            collateral_feed,
+        };
+        (market, leg, leg_feed)
+    }
+
+    /// Through the real pool, on a pair that lists the composite but not its leg: the pool only asks
+    /// about the composite and the debt asset, and the leg's deviation check still holds the
+    /// liquidation. What lowers the position's risk is not held.
+    #[test]
+    fn test_the_guard_holds_a_liquidation_on_a_leg_deviation() {
+        let (market, leg, leg_feed) = setup_composite_market();
+        enable_guard(market);
+        // the leg's feed halves while its reference stays at $1, and the collateral halves with it
+        leg_feed.push_round(ONE / 2, START_TIME + 100);
+        start_cheat_block_timestamp_global(START_TIME + 110);
+        let (solvent, _, _) = market.pool.check_collateralization(market.collateral, market.debt, alice());
+        assert!(!solvent, "fixture: at half price the position reads as underwater");
+        assert!(!market.env.guard.price_check(leg).confirmed, "fixture: the leg's own check must hold");
+        assert!(market.env.guard.price_check(market.debt).confirmed, "fixture: the debt asset is confirmed");
+
+        assert_reverts_with(try_liquidate(market), "price-unconfirmed");
+
+        // alice adds collateral and repays — both lower her risk
+        assert!(alice_modifies(market, 1, 0).is_ok(), "a deposit must never be held");
+        assert!(alice_modifies(market, 0, -1).is_ok(), "a repayment must never be held");
+
+        // once the leg's reference corroborates the fall, the same liquidation goes through
+        set_reference(market.env, leg, 'LEG/USD', SCALE / 2);
+        assert!(try_liquidate(market).is_ok(), "a corroborated leg price must be liquidatable");
+    }
+
     #[test]
     fn test_a_pragma_route_has_no_jump_check() {
         let env = setup();
