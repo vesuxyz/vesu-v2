@@ -997,7 +997,9 @@ pub mod OracleV2 {
         ///   own reference, under the leg's own `max_deviation`, passing in the same cases.
         /// * jump: a Chainlink leg of the route moved more than its `max_jump` within its
         ///   `jump_hold` — the asset's own feed and, for a composite route, the quote or base leg
-        ///   under that leg's own config. An unreadable history passes.
+        ///   under that leg's own config. An unreadable history passes, with one exception: a leg
+        ///   whose feed started a new phase inside the hold is held until `jump_hold` after that
+        ///   phase's first round, since a move across the switch cannot be measured (`feed_jump`).
         ///
         /// Never reverts: every source read is isolated as in `price()`. Unlike `price()` it is not
         /// a validity statement — the pool asserts validity separately — and it does not change what
