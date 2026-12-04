@@ -126,13 +126,13 @@ checksum = "sha256:bf799c794139837f397975ffdf6a7ed5032d198bbf70e87a8f44f144a9dfc
 
 [[package]]
 name = "snforge_scarb_plugin"
-version = "0.46.0"
-source = "git+https://github.com/foundry-rs/starknet-foundry?tag=v0.46.0#8586208d79496a1ccca23b9211e4f6ac910a8070"
+version = "0.65.0"
+source = "git+https://github.com/foundry-rs/starknet-foundry?tag=v0.65.0#79d74ff88a1177837a5291296055a7206d94587e"
 
 [[package]]
 name = "snforge_std"
-version = "0.46.0"
-source = "git+https://github.com/foundry-rs/starknet-foundry?tag=v0.46.0#8586208d79496a1ccca23b9211e4f6ac910a8070"
+version = "0.65.0"
+source = "git+https://github.com/foundry-rs/starknet-foundry?tag=v0.65.0#79d74ff88a1177837a5291296055a7206d94587e"
 dependencies = [
  "snforge_scarb_plugin",
 ]
